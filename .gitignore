@@ -1,0 +1,8 @@
+/agent-check
+/build/
+/dist/
+.blood/
+*.o
+*.pyc
+__pycache__/
+.env
