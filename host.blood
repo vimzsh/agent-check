@@ -1,0 +1,341 @@
+/// Host access: path states, private files, tool lookup and short captured commands.
+namespace agentcheck
+
+/// 0600 and 0700.
+pub const PRIVATE_FILE: u32 = 384
+pub const PRIVATE_DIR: u32 = 448
+
+/// 077 and 0111.
+pub const SHARED_BITS: u16 = 63
+pub const EXEC_BITS: u16 = 73
+
+pub const CAPTURE_MAX_BYTES: u64 = 67108864
+pub const LOG_READ_BYTES: u64 = 2097152
+pub const NANOS_PER_SECOND: u64 = 1000000000
+
+@derive(Copy, Eq)
+pub enum PathState { Regular, Directory, Special, Gone }
+
+/// What `path` itself is; a symlink is `Special`, whatever it points at.
+pub fn path_state(path: str) -> PathState needs { std.sys.Fs } fails { Fatal } {
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => {
+            if (kind is .NotFound | .NotDir) { return .Gone }
+            let shown = clean_line(path)
+            fail Fatal { code: EXIT_USAGE, message: "cannot inspect $shown: $kind" }
+        }
+    }
+    match st.kind {
+        .File => .Regular
+        .Dir => .Directory
+        _ => .Special
+    }
+}
+
+/// True for a regular file, following symlinks.
+pub fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File
+}
+
+/// True for an executable regular file, following symlinks.
+pub fn is_program(path: str) -> bool needs { std.sys.Fs } {
+    let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => return false
+    }
+    (st.kind is .File) && (st.mode & EXEC_BITS) != 0
+}
+
+/// The path with every symlink resolved.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    std.sys.Fs.resolve(path) catch {
+        std.sys.IoError { kind, .. } => {
+            let shown = clean_line(path)
+            fail Fatal { code: EXIT_USAGE, message: "cannot resolve $shown: $kind" }
+        }
+    }
+}
+
+/// Resolves the part of `path` that exists and keeps the rest, so a new directory can be checked
+/// against the repository before it is created.
+pub fn settle_path(path: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    let head = std.path.normalize(path)
+    let rest: Vec<str> = []
+    while rest.len() < 256 {
+        let found: Option<str> = try {
+            .Some(std.sys.Fs.resolve(head)?)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+        if found is .Some(base) {
+            let out = "$base"
+            for i in 0..rest.len() {
+                out = std.path.join(out, rest[rest.len() - 1 - i])
+            }
+            return out
+        }
+        rest.push(base_name(head))
+        let next = "."
+        if head.contains("/") {
+            next = dir_name(head)
+            if next.is_empty() { next = "/" }
+        }
+        head = move next
+    }
+    let shown = clean_line(path)
+    fail Fatal { code: EXIT_USAGE, message: "cannot resolve $shown" }
+}
+
+/// Creates one new 0700 directory; fails when anything already exists there. Blood's `Stat` has no
+/// owner, so an existing directory cannot be proved to be ours and is never reused.
+pub fn create_private_dir(path: str) needs { std.sys.Fs } fails { Fatal } {
+    std.sys.Fs.create_dir_mode(path, PRIVATE_DIR) catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot create $path: $kind" }
+    }
+    let st = std.sys.Fs.lstat(path) catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot inspect $path: $kind" }
+    }
+    if !(st.kind is .Dir) || (st.mode & SHARED_BITS) != 0 {
+        fail Fatal { code: EXIT_USAGE, message: "$path is not a private directory" }
+    }
+}
+
+/// Creates this run's own directory directly below `temp`. A name that is taken is skipped; losing
+/// a race for a free name stops the run.
+pub fn create_run_dir(temp: str, label: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fatal } {
+    let stamp = compact_stamp(std.time.format_rfc3339(std.sys.Clock.wall()))
+    let name = clip(slug(label), 40)
+    let pid = std.sys.Process.pid()
+    let first = std.path.join(temp, "agent-check-$stamp-$name-$pid")
+    let i: u64 = 0
+    while i < 100 {
+        let path = numbered(first, i)
+        let state = path_state(path)?
+        if (state is .Gone) {
+            create_private_dir(path)?
+            return path
+        }
+        i += 1
+    }
+    fail Fatal { code: EXIT_USAGE, message: "cannot find a free run directory name in $temp" }
+}
+
+/// Deletes a directory this run created; `rm -r` does not follow symlinks. False when that fails.
+pub fn remove_tree(path: str) -> bool needs { std.sys.Process, std.sys.Env } {
+    try {
+        let done = capture(["/bin/rm", "-rf", "--", path.clone()], "/", 120)?
+        done.ok
+    } catch {
+        Fatal { .. } => false
+    }
+}
+
+priv fn write_new(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, PRIVATE_FILE)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.set_file_mode(fd, PRIVATE_FILE)?
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Writes a new 0600 file, replacing an earlier regular file but never following a symlink.
+pub fn write_private(path: str, text: str) needs { std.sys.Fs } fails { Fatal } {
+    let state = path_state(path)?
+    if (state is .Regular) {
+        std.sys.Fs.remove(path) catch {
+            std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot replace $path: $kind" }
+        }
+    } else if !(state is .Gone) {
+        fail Fatal { code: EXIT_USAGE, message: "$path is not a regular file" }
+    }
+    write_new(path, text) catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot write $path: $kind" }
+    }
+}
+
+priv fn append_to(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, text)?
+}
+
+/// Adds a note to a log this run created.
+pub fn append_private(path: str, text: str) needs { std.sys.Fs } fails { Fatal } {
+    append_to(path, text) catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot write $path: $kind" }
+    }
+}
+
+/// Step output as text. A very large log keeps its first and last parts only.
+pub struct LogText {
+    text: str
+    partial: bool
+}
+
+priv fn read_ends(path: str) -> LogText needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = std.sys.Fs.size(fd)?
+    if size <= LOG_READ_BYTES * 2 {
+        let whole = std.sys.Fs.read_exact_at(fd, 0, size)?
+        return LogText { text: std.text.from_utf8_lossy(whole), partial: false }
+    }
+    let head = std.sys.Fs.read_exact_at(fd, 0, LOG_READ_BYTES)?
+    let tail = std.sys.Fs.read_exact_at(fd, size - LOG_READ_BYTES, LOG_READ_BYTES)?
+    let text = std.text.from_utf8_lossy(head)
+    text.push("\n")
+    text.push(std.text.from_utf8_lossy(tail))
+    LogText { text: text, partial: true }
+}
+
+pub fn read_log(path: str) -> LogText needs { std.sys.Fs } fails { Fatal } {
+    read_ends(path) catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot read $path: $kind" }
+    }
+}
+
+/// An executable called `name` from an absolute `PATH` entry. Relative entries are skipped because
+/// steps run inside the repository.
+pub fn find_on_path(name: str) -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let path = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    for dir in path.split(":") {
+        if !dir.starts_with("/") { continue }
+        let candidate = std.path.join(dir, name)
+        if is_program(candidate) { return .Some(candidate) }
+    }
+    .None
+}
+
+/// Where pinned tools live, or an empty string when there is no home directory.
+pub fn tool_home() -> str needs { std.sys.Env } fails { Fatal } {
+    let chosen = std.sys.Env.var("FASTLOOP_HOME") ?? ""
+    if !chosen.is_empty() {
+        if !chosen.starts_with("/") {
+            fail Fatal { code: EXIT_USAGE, message: "FASTLOOP_HOME must be an absolute path" }
+        }
+        return chosen
+    }
+    let home = std.sys.home_dir() ?? ""
+    if home.is_empty() { return "" }
+    std.path.join(home, ".local/share/agent-tools/fastloop")
+}
+
+/// Finds a tool in the pinned home, then for JavaScript tools in the repository, then on `PATH`.
+pub fn find_tool(name: str, root: str, repo_local: bool) -> Option<str> needs { std.sys.Fs, std.sys.Env } fails { Fatal } {
+    let home = tool_home()?
+    if !home.is_empty() {
+        let folders: Vec<str> = ["npm/node_modules/.bin", "venv/bin", "bin"]
+        for folder in folders {
+            let candidate = "$home/$folder/$name"
+            if is_program(candidate) { return .Some(candidate) }
+        }
+    }
+    if repo_local {
+        let candidate = "$root/node_modules/.bin/$name"
+        if is_program(candidate) { return .Some(candidate) }
+    }
+    find_on_path(name)
+}
+
+/// Variables that would point git at a different repository or run an external program.
+pub fn is_dropped_variable(name: str) -> bool {
+    let names: Vec<str> = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF"]
+    names.contains(name)
+}
+
+/// The caller's environment plus defaults that keep tools offline and out of the checkout. A
+/// variable the caller already set wins.
+pub fn child_env(scratch: str, extra: Vec<(str, str)>) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = []
+    let names: Vec<str> = []
+    for pair in std.sys.Env.vars() {
+        if is_dropped_variable(pair.0) { continue }
+        names.push(pair.0.clone())
+        env.push("${pair.0}=${pair.1}")
+    }
+    let defaults: Vec<(str, str)> = [
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("PYTHONDONTWRITEBYTECODE", "1"),
+        ("CARGO_NET_OFFLINE", "true"),
+        ("RUSTUP_AUTO_INSTALL", "0"),
+        ("npm_config_offline", "true"),
+        ("npm_config_update_notifier", "false")
+    ]
+    if !scratch.is_empty() {
+        defaults.push(("CARGO_TARGET_DIR", "$scratch/cargo-target"))
+        defaults.push(("RUFF_CACHE_DIR", "$scratch/ruff-cache"))
+    }
+    for pair in defaults {
+        if !names.contains(pair.0) { env.push("${pair.0}=${pair.1}") }
+    }
+    for pair in extra {
+        if !names.contains(pair.0) { env.push("${pair.0}=${pair.1}") }
+    }
+    env
+}
+
+/// The result of a short helper command. `started` is false when it could not be launched.
+pub struct Capture {
+    started: bool
+    ok: bool
+    stdout: Vec<u8>
+    stderr: str
+}
+
+/// A process status as Python reports it: the exit code, or minus the signal number.
+pub fn exit_number(status: std.sys.Exit) -> i64 {
+    match status {
+        .Code(code) => code.to_i64()
+        .Signal(number) => 0 - number.to_i64()
+        .Unknown => -1
+    }
+}
+
+/// Runs a helper and keeps its output in memory. Never used for project checks or tests.
+pub fn capture(argv: Vec<str>, cwd: str, seconds: u64) -> Capture needs { std.sys.Process, std.sys.Env } fails { Fatal } {
+    let cmd = std.sys.argv_command(argv)
+    // argv_command drops stdout unless told otherwise.
+    cmd.stdout = std.sys.Stream.Capture
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, seconds * NANOS_PER_SECOND)
+    cmd.env = .Some(child_env("", []))
+    let program = base_name(argv[0])
+    let done = std.sys.run_bytes(cmd, CAPTURE_MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => {
+            if (kind is .TimedOut) {
+                fail Fatal { code: EXIT_USAGE, message: "$program timed out after ${seconds}s" }
+            }
+            return Capture { started: false, ok: false, stdout: [], stderr: "cannot start $program: $kind" }
+        }
+    }
+    if done.spawn is .Some(_) {
+        return Capture { started: false, ok: false, stdout: [], stderr: "cannot start $program" }
+    }
+    if done.timed_out {
+        fail Fatal { code: EXIT_USAGE, message: "$program timed out after ${seconds}s" }
+    }
+    if done.truncated {
+        fail Fatal { code: EXIT_USAGE, message: "$program printed more than agent-check can hold" }
+    }
+    Capture {
+        started: true,
+        ok: exit_number(done.status) == 0,
+        stdout: done.stdout.clone(),
+        stderr: std.text.from_utf8_lossy(done.stderr),
+    }
+}
+
+/// Helper output as strict UTF-8.
+pub fn output_text(done: Capture, what: str) -> str fails { Fatal } {
+    std.text.from_utf8_slice(done.stdout) catch {
+        std.Malformed { .. } => fail Fatal { code: EXIT_USAGE, message: "$what holds names that are not UTF-8, which is not supported" }
+    }
+}
+
+/// Prints one line.
+pub fn say(line: str) needs { std.sys.Stdio } fails { Fatal } {
+    std.sys.Stdio.write_out("$line\n") catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot write to standard output: $kind" }
+    }
+}

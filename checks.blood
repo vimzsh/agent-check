@@ -1,0 +1,407 @@
+/// The checks themselves: which tool runs on which changed files.
+namespace agentcheck
+
+pub const NO_TOOL: str = "tool not on PATH / FASTLOOP_HOME"
+pub const NO_FORMATTER: str = "no formatter config; use --format-check to force"
+
+/// The change, split by language, with deleted files kept apart.
+pub struct Delta {
+    js: Vec<str>
+    py: Vec<str>
+    rs: Vec<str>
+    other: Vec<str>
+    js_gone: Vec<str>
+    py_gone: Vec<str>
+    rs_gone: Vec<str>
+}
+
+pub fn delta_of(changes: Changes) -> Delta {
+    let other = of_lang(changes.files, .Other)
+    other.append_cloned(changes.special)
+    Delta {
+        js: of_lang(changes.files, .Js),
+        py: of_lang(changes.files, .Py),
+        rs: of_lang(changes.files, .Rs),
+        other: other,
+        js_gone: of_lang(changes.gone, .Js),
+        py_gone: of_lang(changes.gone, .Py),
+        rs_gone: of_lang(changes.gone, .Rs),
+    }
+}
+
+pub fn Delta.has_js(s: Delta) -> bool { !s.js.is_empty() || !s.js_gone.is_empty() }
+pub fn Delta.has_py(s: Delta) -> bool { !s.py.is_empty() || !s.py_gone.is_empty() }
+pub fn Delta.has_rs(s: Delta) -> bool { !s.rs.is_empty() || !s.rs_gone.is_empty() }
+
+/// The languages that need at least one passing check.
+pub fn Delta.areas(s: Delta) -> Vec<Area> {
+    let out: Vec<Area> = []
+    if s.has_js() { out.push(.Js) }
+    if s.has_py() { out.push(.Py) }
+    if s.has_rs() { out.push(.Rs) }
+    out
+}
+
+/// False, with a printed SKIP, when trusted config skips the step.
+pub fn wants(config: Config, mut report: Report, key: str, name: str, area: Area) -> bool needs { std.sys.Stdio } fails { Fatal } {
+    if !config.skip.contains(key) { return true }
+    note_step(mut report, name, area, .Skip, "skipped by trusted config")?
+    false
+}
+
+/// True when the repository configures oxfmt.
+pub fn has_oxfmt_config(root: str) -> bool needs { std.sys.Fs } {
+    let names: Vec<str> = [".oxfmtrc.json", ".oxfmtrc.jsonc", "oxfmt.config.ts", "oxfmt.config.js"]
+    for name in names {
+        if is_file("$root/$name") { return true }
+    }
+    false
+}
+
+/// True when the repository configures `ruff format`.
+pub fn has_ruff_config(root: str) -> bool needs { std.sys.Fs } fails { Fatal } {
+    if is_file("$root/.ruff.toml") || is_file("$root/ruff.toml") { return true }
+    let project = manifest_text("$root/pyproject.toml")?
+    project.contains("[tool.ruff.format]")
+}
+
+/// Whitespace and conflict markers in tracked changes.
+pub fn check_whitespace(session: Session, config: Config, repo: Repo, base_id: str, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if !wants(config, mut report, "git-diff-check", "git-diff-check", .Hygiene)? { return }
+    let against = if base_id.is_empty() { commit_id(repo, "HEAD")? } else { base_id.clone() }
+    if against.is_empty() {
+        note_step(mut report, "git-diff-check", .Hygiene, .Skip, "the repository has no commits yet")?
+        return
+    }
+    let argv: Vec<str> = [repo.git.clone(), "-c", "core.fsmonitor=false", "-C", repo.root.clone(), "diff", "--no-ext-diff", "--check", against.clone(), "--"]
+    let _ = run_step(session, mut report, "git-diff-check", .Hygiene, argv, session.root, [], .Plain)?
+}
+
+/// oxlint and oxfmt on the changed JavaScript and TypeScript files.
+pub fn check_js(session: Session, options: Options, config: Config, files: Vec<str>, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if wants(config, mut report, "oxlint", "oxlint", .Js)? {
+        let tool = find_tool("oxlint", session.root, true)? ?? ""
+        if tool.is_empty() {
+            note_step(mut report, "oxlint", .Js, .Missing, NO_TOOL)?
+        } else {
+            let argv: Vec<str> = [tool.clone()]
+            add_paths(mut argv, files)
+            let _ = run_step(session, mut report, "oxlint", .Js, argv, session.root, [], .Plain)?
+        }
+    }
+    if wants(config, mut report, "oxfmt", "oxfmt", .Js)? {
+        let tool = find_tool("oxfmt", session.root, true)? ?? ""
+        if !options.write && !options.format_check && !has_oxfmt_config(session.root) {
+            note_step(mut report, "oxfmt", .Js, .Skip, NO_FORMATTER)?
+        } else if tool.is_empty() {
+            note_step(mut report, "oxfmt", .Js, .Missing, NO_TOOL)?
+        } else {
+            let argv: Vec<str> = [tool.clone()]
+            if !options.write { argv.push("--check") }
+            add_paths(mut argv, files)
+            let _ = run_step(session, mut report, "oxfmt", .Js, argv, session.root, [], .Plain)?
+        }
+    }
+}
+
+/// The `ruff check` command. A project can set `fix` and `fix-only`, and either one edits files, so
+/// both are turned off.
+pub fn ruff_check_args(tool: str, files: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [tool.clone(), "check", "--no-fix", "--no-fix-only"]
+    add_paths(mut argv, files)
+    argv
+}
+
+/// ruff check and ruff format on the changed Python files.
+pub fn check_py(session: Session, options: Options, config: Config, files: Vec<str>, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let tool = find_tool("ruff", session.root, false)? ?? ""
+    if wants(config, mut report, "ruff", "ruff", .Py)? {
+        if tool.is_empty() {
+            note_step(mut report, "ruff", .Py, .Missing, NO_TOOL)?
+        } else {
+            let argv = ruff_check_args(tool, files)
+            let _ = run_step(session, mut report, "ruff", .Py, argv, session.root, [], .Plain)?
+        }
+    }
+    if wants(config, mut report, "ruff-format", "ruff-format", .Py)? {
+        if !options.write && !options.format_check && !has_ruff_config(session.root)? {
+            note_step(mut report, "ruff-format", .Py, .Skip, NO_FORMATTER)?
+        } else if tool.is_empty() {
+            note_step(mut report, "ruff-format", .Py, .Missing, NO_TOOL)?
+        } else {
+            let argv: Vec<str> = [tool.clone(), "format"]
+            if !options.write { argv.push("--check") }
+            add_paths(mut argv, files)
+            let _ = run_step(session, mut report, "ruff-format", .Py, argv, session.root, [], .Plain)?
+        }
+    }
+}
+
+/// `name` for the first of several like steps, then `name-2`, `name-3`.
+pub fn numbered(name: str, i: u64) -> str {
+    if i == 0 { return name.clone() }
+    let n = i + 1
+    "$name-$n"
+}
+
+/// `-p NAME` for each package.
+pub fn add_packages(mut argv: Vec<str>, packages: Vec<str>) {
+    for package in packages {
+        argv.push("-p")
+        argv.push(package.clone())
+    }
+}
+
+/// The `cargo check` command. `--all-targets` adds tests, benches and examples; Cargo still leaves
+/// out targets whose `required-features` are off.
+pub fn cargo_check_args(cargo: str, packages: Vec<str>) -> Vec<str> {
+    let argv: Vec<str> = [cargo.clone(), "check", "--locked", "--all-targets"]
+    add_packages(mut argv, packages)
+    argv
+}
+
+/// rustfmt on the changed files and `cargo check` on their packages.
+pub fn check_rs(session: Session, options: Options, config: Config, cargo: str, plan: RustPlan, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if wants(config, mut report, "cargo-fmt", "cargo-fmt", .Rs)? {
+        let tool = find_on_path("rustfmt") ?? ""
+        for i in 0..plan.editions.len() {
+            let name = numbered("cargo-fmt", i)
+            if tool.is_empty() {
+                note_step(mut report, name, .Rs, .Missing, "rustfmt not on PATH")?
+                break
+            }
+            let argv: Vec<str> = [tool.clone(), "--edition", plan.editions[i].edition.clone()]
+            if !options.write { argv.push("--check") }
+            add_paths(mut argv, plan.editions[i].files)
+            let _ = run_step(session, mut report, name, .Rs, argv, session.root, [], .Plain)?
+        }
+    }
+    if !wants(config, mut report, "cargo-check", "cargo-check", .Rs)? { return }
+    if cargo.is_empty() {
+        note_step(mut report, "cargo-check", .Rs, .Missing, "cargo not on PATH")?
+        return
+    }
+    for i in 0..plan.broken.len() {
+        let manifest = plan.broken[i].clone()
+        let argv: Vec<str> = [cargo.clone(), "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest.clone()]
+        let _ = run_step(session, mut report, numbered("cargo-metadata", i), .Hygiene, argv, dir_name(manifest), [], .Plain)?
+    }
+    if !plan.orphans.is_empty() {
+        let n = plan.orphans.len()
+        note_step(mut report, "cargo-package", .Rs, .Missing, "$n changed .rs file(s) belong to no Cargo package: ${clean_line(plan.orphans[0])}")?
+    }
+    for i in 0..plan.units.len() {
+        let name = numbered("cargo-check", i)
+        let workspace = plan.units[i].workspace.clone()
+        if !is_file("$workspace/Cargo.lock") {
+            note_step(mut report, name, .Rs, .Missing, "no Cargo.lock; cargo would write one into the checkout")?
+            continue
+        }
+        let argv = cargo_check_args(cargo, plan.units[i].packages)
+        let _ = run_step(session, mut report, name, .Rs, argv, workspace, [], .Plain)?
+    }
+}
+
+/// tsc on the project and ty on the changed files (the whole project with `--full`).
+pub fn check_types(session: Session, options: Options, config: Config, delta: Delta, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let root = session.root.clone()
+    let has_tsconfig = is_file("$root/tsconfig.json")
+    if delta.has_js() || (options.full && has_tsconfig) {
+        if wants(config, mut report, "tsc", "tsc7", .Js)? {
+            let tool = find_tool("tsc", root, true)? ?? ""
+            if !has_tsconfig {
+                note_step(mut report, "tsc7", .Js, .Skip, "no tsconfig.json")?
+            } else if tool.is_empty() {
+                note_step(mut report, "tsc7", .Js, .Missing, "tsc not on PATH / FASTLOOP_HOME")?
+            } else {
+                let argv: Vec<str> = [tool.clone(), "-p", "tsconfig.json", "--noEmit", "--incremental", "--tsBuildInfoFile", "${session.log_dir}/types.tsbuildinfo"]
+                let _ = run_step(session, mut report, "tsc7", .Js, argv, root, [], .Plain)?
+            }
+        }
+    }
+    if !delta.py.is_empty() || (options.full && is_file("$root/pyproject.toml")) {
+        if wants(config, mut report, "ty", "ty", .Py)? {
+            let tool = find_tool("ty", root, false)? ?? ""
+            if tool.is_empty() {
+                note_step(mut report, "ty", .Py, .Missing, NO_TOOL)?
+            } else {
+                let argv: Vec<str> = [tool.clone(), "check"]
+                if !options.full { add_paths(mut argv, delta.py) }
+                let _ = run_step(session, mut report, "ty", .Py, argv, root, [], .Plain)?
+            }
+        }
+    }
+}
+
+/// The pytest command, or an empty list when pytest is not installed. Nothing is ever installed.
+pub fn pytest_command(session: Session, config: Config) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fatal } {
+    if !config.py_test_command.is_empty() { return config.py_test_command.clone() }
+    let local = "${session.root}/.venv/bin/pytest"
+    if is_program(local) { return [local.clone()] }
+    let global = find_on_path("pytest") ?? ""
+    if !global.is_empty() { return [global.clone()] }
+    let python = find_on_path("python3") ?? ""
+    if python.is_empty() { return [] }
+    let probe = capture([python.clone(), "-m", "pytest", "--version"], session.log_dir, 30)?
+    if probe.ok { return [python.clone(), "-m", "pytest"] }
+    []
+}
+
+/// The `test` script of the root `package.json`, or an empty string.
+pub fn npm_test_script(root: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    let text = manifest_text("$root/package.json")?
+    if text.is_empty() { return "" }
+    let value = std.json.decode_value_bytes(text, 64) catch { std.json.Bad { .. } => return "" }
+    let scripts = value.get("scripts") catch { std.NotFound { .. } => return "" }
+    let script = json_member_text(scripts, "test")
+    if script.contains("no test specified") { return "" }
+    script
+}
+
+/// Runs pytest on the focused files.
+pub fn test_py(session: Session, config: Config, targets: Vec<str>, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if targets.is_empty() {
+        note_step(mut report, "pytest-focused", .Py, .Skip, "no matching test files for changed .py")?
+        return
+    }
+    let argv = pytest_command(session, config)?
+    if argv.is_empty() {
+        note_step(mut report, "pytest-focused", .Py, .Missing, "pytest not installed (repo .venv, PATH, or python3 -m pytest); install pytest or pass --test-cmd")?
+        return
+    }
+    argv.push("-q")
+    argv.push("-p")
+    argv.push("no:cacheprovider")
+    add_paths(mut argv, targets)
+    let _ = run_step(session, mut report, "pytest-focused", .Py, argv, session.root, [], .PytestFocused)?
+}
+
+/// Runs the project's vitest or jest script, or the trusted command, on the focused files.
+pub fn test_js(session: Session, config: Config, targets: Vec<str>, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if targets.is_empty() {
+        note_step(mut report, "js-focused", .Js, .Skip, "no matching test files for changed JS/TS")?
+        return
+    }
+    let argv = config.js_test_command.clone()
+    if argv.is_empty() {
+        let script = npm_test_script(session.root)?
+        if !script.contains("vitest") && !script.contains("jest") {
+            note_step(mut report, "js-focused", .Js, .Missing, "tests match but no vitest/jest test script was found; use --test-cmd or --full")?
+            return
+        }
+        let npm = find_on_path("npm") ?? ""
+        if npm.is_empty() {
+            note_step(mut report, "js-focused", .Js, .Missing, "npm not on PATH")?
+            return
+        }
+        argv = [npm.clone(), "test", "--"]
+    }
+    add_paths(mut argv, targets)
+    let _ = run_step(session, mut report, "js-focused", .Js, argv, session.root, [("CI", "1")], .Plain)?
+}
+
+/// Runs the tests of the affected packages with nextest, or `cargo test` without it.
+pub fn test_rs(session: Session, cargo: str, plan: RustPlan, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if cargo.is_empty() {
+        note_step(mut report, "cargo-test", .Rs, .Missing, "cargo not on PATH")?
+        return
+    }
+    let nextest = find_tool("cargo-nextest", session.root, false)? ?? ""
+    for i in 0..plan.units.len() {
+        let workspace = plan.units[i].workspace.clone()
+        let name = if nextest.is_empty() { numbered("cargo-test", i) } else { numbered("nextest-focused", i) }
+        if !is_file("$workspace/Cargo.lock") {
+            note_step(mut report, name, .Rs, .Missing, "no Cargo.lock; cargo would write one into the checkout")?
+            continue
+        }
+        let argv: Vec<str> = [cargo.clone(), "test", "--locked"]
+        let reading = Reading.CargoTest
+        if !nextest.is_empty() {
+            argv = [nextest.clone(), "nextest", "run", "--locked"]
+            reading = Reading.Nextest
+        }
+        add_packages(mut argv, plan.units[i].packages)
+        if plan.units[i].tests_only {
+            for target in plan.units[i].tests {
+                argv.push("--test")
+                argv.push(target.clone())
+            }
+        }
+        let _ = run_step(session, mut report, name, .Rs, argv, workspace, [], reading)?
+    }
+}
+
+/// Runs the operator's `--test-cmd`. With no focused tests, `{files}` would expand to nothing and
+/// the command could pass without testing, so that case is reported as missing instead.
+pub fn test_custom(session: Session, template: str, targets: Vec<str>, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let script = template.clone()
+    if template.contains("{files}") {
+        if targets.is_empty() {
+            note_step(mut report, "focused-tests", .All, .Missing, "no focused tests matched, so {files} would be empty")?
+            return
+        }
+        let paths: Vec<str> = []
+        add_paths(mut paths, targets)
+        script = template.replace("{files}", shell_join(paths))
+    }
+    let argv: Vec<str> = ["/bin/sh", "-c", script.clone()]
+    let _ = run_step(session, mut report, "focused-tests", .All, argv, session.root, [], .Plain)?
+}
+
+/// The whole test suite: trusted `full_commands`, else pytest, npm and cargo where they apply.
+pub fn test_full(session: Session, config: Config, delta: Delta, cargo: str, plan: RustPlan, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    if !config.full_commands.is_empty() {
+        for i in 0..config.full_commands.len() {
+            let n = i + 1
+            let _ = run_step(session, mut report, "full-$n", .All, config.full_commands[i], session.root, [], .Plain)?
+        }
+        return
+    }
+    if config.present && !config.trusted {
+        say("note: --full used auto-detected suite; repo full_commands need --trust-repo-config")?
+    }
+    let root = session.root.clone()
+    let before = report.steps.len()
+    if delta.has_py() || is_file("$root/pyproject.toml") {
+        let argv = pytest_command(session, config)?
+        if argv.is_empty() {
+            note_step(mut report, "pytest-full", .Py, .Missing, "pytest not installed; install pytest or pass --trust-repo-config")?
+        } else {
+            argv.push("-q")
+            argv.push("-p")
+            argv.push("no:cacheprovider")
+            let _ = run_step(session, mut report, "pytest-full", .Py, argv, root, [], .PytestFull)?
+        }
+    }
+    if delta.has_js() || is_file("$root/package.json") {
+        let npm = find_on_path("npm") ?? ""
+        if npm_test_script(root)?.is_empty() {
+            note_step(mut report, "npm-test-full", .Js, .Missing, "package.json has no test script")?
+        } else if npm.is_empty() {
+            note_step(mut report, "npm-test-full", .Js, .Missing, "npm not on PATH")?
+        } else {
+            let argv: Vec<str> = [npm.clone(), "test"]
+            let _ = run_step(session, mut report, "npm-test-full", .Js, argv, root, [("CI", "1")], .Plain)?
+        }
+    }
+    let workspaces: Vec<str> = []
+    for unit in plan.units {
+        workspaces.push(unit.workspace.clone())
+    }
+    if is_file("$root/Cargo.toml") && !workspaces.contains(root) { workspaces.push(root.clone()) }
+    for i in 0..workspaces.len() {
+        let name = numbered("cargo-test-full", i)
+        let workspace = workspaces[i].clone()
+        if cargo.is_empty() {
+            note_step(mut report, name, .Rs, .Missing, "cargo not on PATH")?
+        } else if !is_file("$workspace/Cargo.lock") {
+            note_step(mut report, name, .Rs, .Missing, "no Cargo.lock; cargo would write one into the checkout")?
+        } else {
+            let argv: Vec<str> = [cargo.clone(), "test", "--workspace", "--locked"]
+            let _ = run_step(session, mut report, name, .Rs, argv, workspace, [], .CargoTest)?
+        }
+    }
+    if report.steps.len() == before {
+        note_step(mut report, "full-suite", .All, .Missing, "no pytest, npm or cargo test suite was found")?
+    }
+}

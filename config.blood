@@ -1,0 +1,127 @@
+/// `.agent-check.json`. It is untrusted input: without `--trust-repo-config` it is never parsed,
+/// and with it, anything unexpected stops the run instead of quietly weakening the checks.
+namespace agentcheck
+
+pub const CONFIG_NAME: str = ".agent-check.json"
+pub const CONFIG_MAX_BYTES: u64 = 1048576
+
+pub struct Config {
+    present: bool = false
+    trusted: bool = false
+    skip: Vec<str> = Vec.new()
+    ignore: Vec<str> = Vec.new()
+    py_test_command: Vec<str> = Vec.new()
+    js_test_command: Vec<str> = Vec.new()
+    full_commands: Vec<Vec<str>> = Vec.new()
+}
+
+/// A JSON list of non-empty strings, or `.None` for anything else.
+pub fn string_list(value: std.json.Value) -> Option<Vec<str>> {
+    if value is .List(items) {
+        let out: Vec<str> = []
+        for i in 0..items.len() {
+            let item = items.get(i).clone()
+            if item is .Str(text) {
+                if text.is_empty() || has_nul(text) { return .None }
+                out.push(text.clone())
+            } else {
+                return .None
+            }
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// A JSON list of argv lists.
+pub fn command_list(value: std.json.Value) -> Vec<Vec<str>> fails { Fatal } {
+    let out: Vec<Vec<str>> = []
+    if value is .List(items) {
+        for i in 0..items.len() {
+            let argv = string_list(items.get(i)) ?? []
+            if argv.is_empty() {
+                fail Fatal { code: EXIT_USAGE, message: "config full_commands entries must be argv lists (shell strings are refused)" }
+            }
+            out.push(move argv)
+        }
+        return out
+    }
+    fail Fatal { code: EXIT_USAGE, message: "config full_commands must be a list of argv lists" }
+}
+
+/// A list-of-strings setting, refused when it has another shape.
+pub fn config_strings(key: str, value: std.json.Value) -> Vec<str> fails { Fatal } {
+    let list = string_list(value)
+    let .Some(found) = list else {
+        fail Fatal { code: EXIT_USAGE, message: "config '${key}' must be a list of non-empty strings" }
+    }
+    found
+}
+
+/// Step names that trusted config may skip.
+pub fn is_skippable(name: str) -> bool {
+    let names: Vec<str> = ["git-diff-check", "oxlint", "oxfmt", "ruff", "ruff-format", "cargo-fmt", "cargo-check", "tsc", "ty"]
+    names.contains(name)
+}
+
+/// Stores one config key; unknown keys are refused.
+pub fn set_config_key(key: str, value: std.json.Value, mut config: Config) fails { Fatal } {
+    if key == "skip" {
+        config.skip = config_strings(key, value)?
+        for name in config.skip {
+            if !is_skippable(name) {
+                let shown = clean_line(name)
+                fail Fatal { code: EXIT_USAGE, message: "config 'skip' names an unknown step: $shown" }
+            }
+        }
+    } else if key == "ignore" {
+        config.ignore = config_strings(key, value)?
+    } else if key == "py_test_command" {
+        config.py_test_command = config_strings(key, value)?
+    } else if key == "js_test_command" {
+        config.js_test_command = config_strings(key, value)?
+    } else if key == "full_commands" {
+        config.full_commands = command_list(value)?
+    } else {
+        let shown = clean_line(key)
+        fail Fatal { code: EXIT_USAGE, message: "config key is not supported: $shown" }
+    }
+}
+
+/// Parses trusted config text.
+pub fn parse_config(text: str) -> Config fails { Fatal } {
+    let value = std.json.decode_value_bytes(text, 32) catch {
+        std.json.Bad { at, .. } => fail Fatal { code: EXIT_USAGE, message: "$CONFIG_NAME is not valid JSON (byte $at)" }
+    }
+    let config = Config { present: true, trusted: true }
+    match value {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                set_config_key(keys.get(i), values.get(i), mut config)?
+            }
+        }
+        _ => fail Fatal { code: EXIT_USAGE, message: "$CONFIG_NAME must hold a JSON object" }
+    }
+    config
+}
+
+/// Reads the repository's config when the operator trusts it.
+pub fn load_config(root: str, trusted: bool) -> Config needs { std.sys.Fs, std.sys.Stdio } fails { Fatal } {
+    let path = std.path.join(root, CONFIG_NAME)
+    let state = path_state(path)?
+    if (state is .Gone) { return Config {} }
+    if !trusted {
+        std.sys.Stdio.eprintln("agent-check: WARNING $CONFIG_NAME present but UNTRUSTED; ignoring it (pass --trust-repo-config to honor repo config)")
+        return Config { present: true }
+    }
+    if !(state is .Regular) {
+        fail Fatal { code: EXIT_USAGE, message: "$CONFIG_NAME is not a regular file" }
+    }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, CONFIG_MAX_BYTES) catch {
+        std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot read $CONFIG_NAME: $kind" }
+    }
+    let text = raw.to_str() catch {
+        std.Malformed { .. } => fail Fatal { code: EXIT_USAGE, message: "$CONFIG_NAME is not UTF-8" }
+    }
+    parse_config(text)?
+}

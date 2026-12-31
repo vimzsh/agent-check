@@ -1,0 +1,301 @@
+/// agent-check: fast local checks for changed files, with focused tests.
+///
+/// The program asks git what changed, runs the checks that apply, keeps full output in private
+/// logs, and prints one line per step. Exit status 0 means verified; missing tools never pass.
+namespace agentcheck
+
+/// The steps this run would take, for `--list`.
+pub fn planned_steps(options: Options, config: Config, delta: Delta, root: str) -> Vec<str> needs { std.sys.Fs } {
+    let steps: Vec<str> = []
+    let check = if options.write { "(write)" } else { "--check" }
+    if options.files.is_empty() && !config.skip.contains("git-diff-check") { steps.push("git diff --check") }
+    if !delta.js.is_empty() {
+        if !config.skip.contains("oxlint") { steps.push("oxlint") }
+        if !config.skip.contains("oxfmt") { steps.push("oxfmt $check") }
+    }
+    if !delta.py.is_empty() {
+        if !config.skip.contains("ruff") { steps.push("ruff check") }
+        if !config.skip.contains("ruff-format") { steps.push("ruff format $check") }
+    }
+    if delta.has_rs() {
+        if !delta.rs.is_empty() && !config.skip.contains("cargo-fmt") { steps.push("cargo fmt $check") }
+        if !config.skip.contains("cargo-check") { steps.push("cargo check --all-targets (affected pkg)") }
+    }
+    if options.typecheck || options.full {
+        let has_ts = delta.has_js() || (options.full && is_file("$root/tsconfig.json"))
+        let has_ty = !delta.py.is_empty() || (options.full && is_file("$root/pyproject.toml"))
+        if has_ts && !config.skip.contains("tsc") { steps.push("tsc7 typecheck") }
+        if has_ty && !config.skip.contains("ty") { steps.push("ty check") }
+    }
+    if options.no_tests { return steps }
+    if !options.test_cmd.is_empty() { steps.push("focused tests: ${clean_line(options.test_cmd)}") }
+    if options.full {
+        for argv in config.full_commands {
+            steps.push("full tests: ${clean_line(shell_join(argv))}")
+        }
+        if config.full_commands.is_empty() { steps.push("full tests") }
+    } else if options.test_cmd.is_empty() {
+        steps.push("focused tests")
+    }
+    steps
+}
+
+/// Prints `label` with up to ten paths.
+pub fn say_paths(label: str, paths: Vec<str>) needs { std.sys.Stdio } fails { Fatal } {
+    if paths.is_empty() { return }
+    let shown: Vec<str> = []
+    for path in paths {
+        if shown.len() < 10 { shown.push(clean_line(path)) }
+    }
+    let list = std.text.join(shown, ", ")
+    let more = if paths.len() > 10 { ", ..." } else { "" }
+    say("note: ${paths.len()} $label: $list$more")?
+}
+
+/// Prints the paths no checker covers and the ones that were left out.
+pub fn say_uncovered(changes: Changes, delta: Delta) needs { std.sys.Stdio } fails { Fatal } {
+    say_paths("changed file(s) with no checker", delta.other)?
+    say_paths("deleted or renamed-away file(s)", changes.gone)?
+    say_paths("untracked path(s) in generated directories left out", changes.generated)?
+    say_paths("path(s) ignored by trusted config", changes.ignored)?
+}
+
+/// Prints the plan and runs nothing.
+pub fn show_list(options: Options, config: Config, changes: Changes, delta: Delta, root: str) needs { std.sys.Fs, std.sys.Stdio } fails { Fatal } {
+    for path in changes.files {
+        say("  changed: ${clean_line(path)}")?
+    }
+    for path in changes.gone {
+        say("  deleted: ${clean_line(path)}")?
+    }
+    for path in changes.special {
+        say("  not a regular file: ${clean_line(path)}")?
+    }
+    let steps = planned_steps(options, config, delta, root)
+    let plan = if steps.is_empty() { "(none)" } else { std.text.join(steps, ", ") }
+    say("planned: $plan")?
+    say_paths("untracked path(s) in generated directories left out", changes.generated)?
+    say_paths("path(s) ignored by trusted config", changes.ignored)?
+    if config.present && !config.trusted {
+        say("note: $CONFIG_NAME ignored (untrusted); planned steps exclude config commands/skips")?
+    }
+    if options.write && !options.approve_write {
+        say("note: --write shown for preview only; a real run needs --approve-write")?
+    }
+}
+
+/// Creates the directory named by `--log-dir`. It must be new and outside the repository.
+pub fn create_log_dir(chosen: str, root: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    let log_dir = settle_path(chosen)?
+    if is_inside(root, log_dir) {
+        fail Fatal { code: EXIT_USAGE, message: "--log-dir is inside the repository" }
+    }
+    let state = path_state(log_dir)?
+    if !(state is .Gone) {
+        fail Fatal { code: EXIT_USAGE, message: "--log-dir already exists; name a new directory" }
+    }
+    let parent = dir_name(log_dir)
+    if !parent.is_empty() {
+        std.sys.Fs.make_dir_all(parent) catch {
+            std.sys.IoError { kind, .. } => fail Fatal { code: EXIT_USAGE, message: "cannot create --log-dir: $kind" }
+        }
+    }
+    create_private_dir(log_dir)?
+    log_dir
+}
+
+/// Creates this run's private directory below `temp_dir`, always outside the repository. It holds
+/// the caches, and the logs unless `--log-dir` names another place.
+pub fn open_session(options: Options, root: str, temp_dir: str) -> Session needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { Fatal } {
+    let temp = real_path(temp_dir)?
+    if is_inside(root, temp) {
+        fail Fatal { code: EXIT_USAGE, message: "the temporary directory is inside the repository; set TMPDIR elsewhere" }
+    }
+    let log_dir = ""
+    if !options.log_dir.is_empty() { log_dir = create_log_dir(options.log_dir, root)? }
+    let run_dir = create_run_dir(temp, base_name(root))?
+    if options.log_dir.is_empty() { log_dir = run_dir.clone() }
+    let scratch = "$run_dir/cache"
+    create_private_dir(scratch)?
+    Session {
+        root: root.clone(),
+        log_dir: log_dir,
+        scratch: scratch,
+        timeout_s: options.timeout_s,
+        max_diag: options.max_diag,
+        raw: options.raw,
+    }
+}
+
+/// Focused tests for the change, or the operator's own command.
+pub fn run_tests(session: Session, options: Options, config: Config, delta: Delta, cargo: str, plan: RustPlan, mut report: Report) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let custom = !options.test_cmd.is_empty()
+    if custom || !options.full {
+        let index = TestIndex {}
+        if delta.has_py() || delta.has_js() { index = index_tests(session.root) }
+        say_paths("unreadable director(ies) not searched for tests", index.unreadable)?
+        let py_tests = py_focus(delta.py, delta.py_gone, index.files)
+        let js_tests = js_focus(delta.js, delta.js_gone, index.files)
+        if custom {
+            let targets = py_tests.clone()
+            targets.append_cloned(js_tests)
+            test_custom(session, options.test_cmd, targets, mut report)?
+        } else {
+            if delta.has_py() { test_py(session, config, py_tests, mut report)? }
+            if delta.has_js() { test_js(session, config, js_tests, mut report)? }
+            if delta.has_rs() { test_rs(session, cargo, plan, mut report)? }
+        }
+    }
+    if options.full { test_full(session, config, delta, cargo, plan, mut report)? }
+}
+
+/// The `--json` summary.
+pub fn summary_json(options: Options, config: Config, changes: Changes, delta: Delta, root: str, steps: Vec<Step>, verdict: Verdict, millis: u64) -> str {
+    let rows: Vec<str> = []
+    for step in steps {
+        rows.push(json_step(step))
+    }
+    let fields: Vec<str> = [
+        "\"version\": ${json_quote(VERSION)}",
+        "\"repo\": ${json_quote(root)}",
+        "\"result\": ${json_quote(verdict.label)}",
+        "\"exit_code\": ${verdict.exit}",
+        "\"reasons\": ${json_text_list(verdict.reasons)}",
+        "\"changed\": ${json_text_list(changes.files)}",
+        "\"deleted\": ${json_text_list(changes.gone)}",
+        "\"generated\": ${json_text_list(changes.generated)}",
+        "\"ignored\": ${json_text_list(changes.ignored)}",
+        "\"unchecked_other\": ${json_text_list(delta.other)}",
+        "\"pass\": ${count_status(steps, Status.Pass)}",
+        "\"fail\": ${count_status(steps, Status.Fail)}",
+        "\"skip\": ${count_status(steps, Status.Skip)}",
+        "\"missing\": ${count_status(steps, Status.Missing)}",
+        "\"config_present\": ${config.present}",
+        "\"config_trusted\": ${config.trusted}",
+        "\"write\": ${options.write}",
+        "\"write_approved\": ${options.approve_write}",
+        "\"seconds\": ${seconds_json(millis)}"
+    ]
+    let head = std.text.join(fields, ",\n  ")
+    let body = std.text.join(rows, ",\n    ")
+    "{\n  $head,\n  \"steps\": [\n    $body\n  ]\n}\n"
+}
+
+/// Runs every step for the change and reports the verdict.
+pub fn run_checks(options: Options, repo: Repo, base_id: str, config: Config, changes: Changes, delta: Delta) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let began = std.sys.Clock.now()
+    let session = open_session(options, repo.root, std.sys.temp_dir())?
+    let report = Report {}
+    if options.files.is_empty() { check_whitespace(session, config, repo, base_id, mut report)? }
+    if !delta.js.is_empty() { check_js(session, options, config, delta.js, mut report)? }
+    if !delta.py.is_empty() { check_py(session, options, config, delta.py, mut report)? }
+    let cargo = find_on_path("cargo") ?? ""
+    let plan = RustPlan {}
+    if delta.has_rs() {
+        plan = plan_rust(repo.root, cargo, delta.rs, delta.rs_gone)?
+        check_rs(session, options, config, cargo, plan, mut report)?
+    }
+    if options.typecheck || options.full { check_types(session, options, config, delta, mut report)? }
+    if !options.no_tests { run_tests(session, options, config, delta, cargo, plan, mut report)? }
+    if !remove_tree(session.scratch) { say("note: could not delete this run's caches: ${session.scratch}")? }
+
+    let verdict = decide(report.steps, delta.areas())
+    let millis = (std.sys.Clock.now() - began) / 1000000
+    let passed = count_status(report.steps, .Pass)
+    let failed = count_status(report.steps, .Fail)
+    let skipped = count_status(report.steps, .Skip)
+    let missing = count_status(report.steps, .Missing)
+    say("SUMMARY pass=$passed fail=$failed skip=$skipped missing=$missing ${seconds_short(millis)}s logdir=${session.log_dir}")?
+    if missing > 0 {
+        let names = [step.name.clone() for step in report.steps if step.status == Status.Missing]
+        let list = std.text.join(names, ", ")
+        say("missing tools (not passes): $list")?
+    }
+    if passed == 0 && failed == 0 {
+        say("WARNING: nothing was actually checked (0 passes); see SKIP/MISSING above")?
+    }
+    say_uncovered(changes, delta)?
+    if options.json {
+        let path = "${session.log_dir}/summary.json"
+        write_private(path, summary_json(options, config, changes, delta, repo.root, report.steps, verdict, millis))?
+        say("summary_json=$path")?
+    }
+    let reasons = std.text.join(verdict.reasons, "; ")
+    let why = if reasons.is_empty() { "" } else { ": $reasons" }
+    say("RESULT ${verdict.label}$why")?
+    verdict.exit
+}
+
+/// Parses arguments, finds the change, then lists or checks it.
+pub fn run_program(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let options = parse_options(args)?
+    if options.help {
+        say(help_text())?
+        return 0
+    }
+    if options.version {
+        say("agent-check $VERSION")?
+        return 0
+    }
+    let has_files = !options.files.is_empty()
+    let repo = open_repo(options.repo, has_files)?
+    let config = load_config(repo.root, options.trust_config)?
+    if config.present && !config.trusted {
+        say("config: UNTRUSTED (ignored; --trust-repo-config to honor)")?
+    } else if config.present {
+        say("config: TRUSTED (--trust-repo-config)")?
+    }
+    let base_id = ""
+    if !options.base.is_empty() {
+        base_id = commit_id(repo, options.base)?
+        if base_id.is_empty() {
+            fail Fatal { code: EXIT_USAGE, message: "--base is not a commit: ${clean_line(options.base)}" }
+        }
+    }
+    let changes = Changes {}
+    if has_files {
+        changes = explicit_changes(repo.root, options.files, config.ignore)?
+    } else {
+        changes = git_changes(repo, base_id, config.ignore)?
+    }
+    let delta = delta_of(changes)
+    let typecheck = options.typecheck || options.full
+    say("repo=${clean_line(repo.root)} files=${changes.files.len()} js=${delta.js.len()} py=${delta.py.len()} rs=${delta.rs.len()} other=${delta.other.len()} deleted=${changes.gone.len()} typecheck=$typecheck full=${options.full} write=${options.write}")?
+    if options.list {
+        show_list(options, config, changes, delta, repo.root)?
+        return 0
+    }
+    let changed = changes.files.len() + changes.gone.len() + changes.special.len()
+    if changed == 0 && !options.full {
+        say_uncovered(changes, delta)?
+        let reason = left_out_reason(changes)
+        if !reason.is_empty() {
+            say("RESULT UNVERIFIED: $reason")?
+            return EXIT_UNVERIFIED
+        }
+        say("no changed files; nothing to check")?
+        return 0
+    }
+    run_checks(options, repo, base_id, config, changes, delta)?
+}
+
+/// Refuses arguments that are not UTF-8 before they are decoded.
+pub fn check_argument_bytes() needs { std.sys.Env } fails { Fatal } {
+    for raw in std.os.args_bytes() {
+        if !std.bytes.is_valid_utf8(raw) {
+            fail Fatal { code: EXIT_USAGE, message: "arguments must be UTF-8" }
+        }
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    try {
+        check_argument_bytes()?
+        run_program(std.os.args())?
+    } catch {
+        Fatal { code, message } => {
+            std.sys.Stdio.eprintln("agent-check: $message")
+            code
+        }
+    }
+}

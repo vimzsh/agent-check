@@ -1,0 +1,238 @@
+/// Running steps, recording results, and deciding whether the change was verified.
+namespace agentcheck
+
+@derive(Copy, Eq)
+pub enum Status { Pass, Fail, Skip, Missing }
+
+pub fn status_word(status: Status) -> str {
+    match status {
+        .Pass => "PASS"
+        .Fail => "FAIL"
+        .Skip => "SKIP"
+        .Missing => "MISSING"
+    }
+}
+
+/// What a passing step verifies. `Hygiene` (whitespace) verifies no code; `All` covers everything.
+@derive(Copy, Eq)
+pub enum Area { Hygiene, Js, Py, Rs, All }
+
+/// How to read a step's exit status when the tool reports that it ran no tests.
+@derive(Copy, Eq)
+pub enum Reading { Plain, PytestFocused, PytestFull, CargoTest, Nextest }
+
+pub struct Step {
+    name: str
+    area: Area
+    status: Status
+    ran: bool = false
+    exit: i64 = 0
+    millis: u64 = 0
+    lines: u64 = 0
+    log: str = ""
+    why: str = ""
+}
+
+pub struct Report {
+    steps: Vec<Step> = Vec.new()
+}
+
+/// Settings shared by every step of one run. `scratch` holds this run's caches only.
+pub struct Session {
+    root: str
+    log_dir: str
+    scratch: str
+    timeout_s: u64
+    max_diag: u64
+    raw: bool
+}
+
+/// How one process ended.
+pub struct Outcome {
+    exit: i64
+    timed_out: bool = false
+    absent: bool = false
+    note: str = ""
+}
+
+/// Records and prints a step that did not run.
+pub fn note_step(mut report: Report, name: str, area: Area, status: Status, why: str) needs { std.sys.Stdio } fails { Fatal } {
+    let word = status_word(status)
+    say("$name: $word ($why)")?
+    report.steps.push(Step { name: name.clone(), area: area, status: status, why: why.clone() })
+}
+
+/// Starts `argv` with its output going straight to `log`, and waits for it.
+pub fn launch(session: Session, argv: Vec<str>, cwd: str, extra: Vec<(str, str)>, log: str) -> Outcome needs { std.sys.Process, std.sys.Env } {
+    let cmd = std.sys.argv_command(argv)
+    std.sys.in_dir(mut cmd, cwd)
+    std.sys.timeout(mut cmd, session.timeout_s * NANOS_PER_SECOND)
+    cmd.env = .Some(child_env(session.scratch, extra))
+    cmd.stdout = std.sys.Stream.File { path: log.clone(), append: true }
+    cmd.stderr = std.sys.Stream.MergeStdout
+    let program = clean_line(argv[0])
+    let done = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            if (kind is .TimedOut) {
+                return Outcome { exit: 124, timed_out: true, note: "timed out after ${session.timeout_s}s" }
+            }
+            let absent = (kind is .NotFound)
+            return Outcome { exit: 127, absent: absent, note: "cannot start $program: $kind" }
+        }
+    }
+    if done.timed_out {
+        return Outcome { exit: 124, timed_out: true, note: "timed out after ${session.timeout_s}s" }
+    }
+    Outcome { exit: exit_number(done.status) }
+}
+
+/// The status and reason for a finished process.
+pub fn judge_outcome(outcome: Outcome, reading: Reading, log: LogText) -> (Status, str) {
+    if outcome.absent { return (Status.Missing, outcome.note.clone()) }
+    if outcome.exit == 0 {
+        if reading == Reading.CargoTest && !log.partial && cargo_test_count(log.text) == .Some(0) {
+            return (Status.Skip, "the affected packages have no tests")
+        }
+        return (Status.Pass, "")
+    }
+    if outcome.exit == 5 && reading == Reading.PytestFocused {
+        return (Status.Missing, "pytest collected no tests from the focused files")
+    }
+    if outcome.exit == 5 && reading == Reading.PytestFull {
+        return (Status.Skip, "pytest collected no tests")
+    }
+    if outcome.exit == 4 && reading == Reading.Nextest {
+        return (Status.Skip, "the affected packages have no tests")
+    }
+    (Status.Fail, outcome.note.clone())
+}
+
+/// Runs one step, keeps its full output in a private log, and prints a compact result.
+pub fn run_step(
+    session: Session,
+    mut report: Report,
+    name: str,
+    area: Area,
+    argv: Vec<str>,
+    cwd: str,
+    extra: Vec<(str, str)>,
+    reading: Reading
+) -> Status needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock } fails { Fatal } {
+    let number = pad2(report.steps.len() + 1)
+    let file = slug(name)
+    let log = "${session.log_dir}/$number-$file.log"
+    write_private(log, "")?
+    let began = std.sys.Clock.now()
+    let outcome = launch(session, argv, cwd, extra, log)
+    let millis = (std.sys.Clock.now() - began) / 1000000
+    if !outcome.note.is_empty() {
+        append_private(log, "\n[agent-check] ${outcome.note}\n")?
+    }
+    let output = read_log(log)?
+    let judged = judge_outcome(outcome, reading, output)
+    let status = judged.0
+    let why = judged.1.clone()
+    let lines = count_lines(output.text)
+    let word = status_word(status)
+    let took = seconds_short(millis)
+    let reason = if why.is_empty() { "" } else { " ($why)" }
+    say("$name: $word$reason exit=${outcome.exit} ${took}s lines=$lines log=$log")?
+    if session.raw {
+        say(clip(output.text, 20000))?
+    } else if (status is .Fail) {
+        for line in diagnostics(output.text, session.max_diag) {
+            say("  | $line")?
+        }
+    }
+    report.steps.push(Step {
+        name: name.clone(),
+        area: area,
+        status: status,
+        ran: true,
+        exit: outcome.exit,
+        millis: millis,
+        lines: lines,
+        log: log.clone(),
+        why: why.clone(),
+    })
+    status
+}
+
+pub fn count_status(steps: Vec<Step>, status: Status) -> u64 {
+    let n: u64 = 0
+    for step in steps {
+        if step.status == status { n += 1 }
+    }
+    n
+}
+
+/// True when a passing step covers `area`.
+pub fn is_covered(steps: Vec<Step>, area: Area) -> bool {
+    for step in steps {
+        if step.status == Status.Pass && (step.area == area || step.area == Area.All) { return true }
+    }
+    false
+}
+
+/// The final answer. Only exit status 0 means that the change was verified.
+pub struct Verdict {
+    exit: u8
+    label: str
+    reasons: Vec<str>
+}
+
+/// Decides the result. A missing tool, or a changed language with no passing check, is unverified.
+pub fn decide(steps: Vec<Step>, areas: Vec<Area>) -> Verdict {
+    let reasons: Vec<str> = []
+    if count_status(steps, .Fail) > 0 {
+        for step in steps {
+            if step.status == Status.Fail { reasons.push("${step.name} failed") }
+        }
+        return Verdict { exit: EXIT_FAILED, label: "FAILED", reasons: reasons }
+    }
+    for step in steps {
+        if step.status == Status.Missing { reasons.push("${step.name} is missing") }
+    }
+    for area in areas {
+        if is_covered(steps, area) { continue }
+        let language = match area {
+            .Js => "JavaScript/TypeScript"
+            .Py => "Python"
+            .Rs => "Rust"
+            _ => "code"
+        }
+        reasons.push("no $language check passed")
+    }
+    if areas.is_empty() {
+        let covered = is_covered(steps, .All) || is_covered(steps, .Js) || is_covered(steps, .Py) || is_covered(steps, .Rs)
+        if !covered { reasons.push("no check covers these files") }
+    }
+    if reasons.is_empty() {
+        return Verdict { exit: 0, label: "VERIFIED", reasons: reasons }
+    }
+    Verdict { exit: EXIT_UNVERIFIED, label: "UNVERIFIED", reasons: reasons }
+}
+
+pub fn json_text_list(items: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for item in items {
+        parts.push(json_quote(item))
+    }
+    let body = std.text.join(parts, ", ")
+    "[$body]"
+}
+
+/// `text` as a quoted JSON string.
+pub fn json_quote(text: str) -> str {
+    std.json.encode<str>(text)
+}
+
+pub fn json_step(step: Step) -> str {
+    let name = json_quote(step.name)
+    let status = json_quote(status_word(step.status))
+    let exit = if step.ran { "${step.exit}" } else { "null" }
+    let log = if step.ran { json_quote(step.log) } else { "null" }
+    let why = json_quote(step.why)
+    let seconds = seconds_json(step.millis)
+    "{\"step\": $name, \"status\": $status, \"exit\": $exit, \"seconds\": $seconds, \"lines\": ${step.lines}, \"log\": $log, \"why\": $why}"
+}

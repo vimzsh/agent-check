@@ -1,0 +1,203 @@
+/// Command-line options. Anything not listed here is refused with exit status 2.
+namespace agentcheck
+
+pub const VERSION: str = "0.1.0"
+
+pub const EXIT_FAILED: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_UNVERIFIED: u8 = 3
+
+pub struct Options {
+    repo: str = "."
+    base: str = ""
+    files: Vec<str> = Vec.new()
+    test_cmd: str = ""
+    log_dir: str = ""
+    timeout_s: u64 = 180
+    max_diag: u64 = 12
+    list: bool = false
+    typecheck: bool = false
+    full: bool = false
+    write: bool = false
+    approve_write: bool = false
+    trust_config: bool = false
+    no_tests: bool = false
+    raw: bool = false
+    json: bool = false
+    format_check: bool = false
+    help: bool = false
+    version: bool = false
+}
+
+pub fn help_text() -> str {
+    let lines: Vec<str> = [
+        "agent-check: fast local checks for changed files, with focused tests",
+        "",
+        "usage: agent-check [options]",
+        "",
+        "what to check",
+        "  --repo DIR           repository (default: the one holding the current directory)",
+        "  --base REF           also check files changed since REF",
+        "  --files F...         check exactly these files, relative to the repository root",
+        "  --list               print changed files and planned steps, then run nothing",
+        "",
+        "what to run",
+        "  --typecheck          add tsc and ty",
+        "  --full               add typechecks and the full test suite",
+        "  --no-tests           skip tests; not a sandbox: linters, compilers and build scripts",
+        "                       can still run code from the repository",
+        "  --test-cmd CMD       run CMD with /bin/sh for focused tests; {files} is replaced",
+        "                       by the quoted focused test paths",
+        "  --format-check       check formatting even without formatter configuration",
+        "  --timeout SEC        limit per step (default 180)",
+        "",
+        "approvals",
+        "  --trust-repo-config  honor .agent-check.json (ignored by default)",
+        "  --write              apply formatters; needs --approve-write",
+        "  --approve-write      approve formatters that modify files",
+        "",
+        "output",
+        "  --json               write summary.json into the log directory",
+        "  --log-dir DIR        new log directory, outside the repository; must not exist yet",
+        "  --max-diag N         diagnostic lines shown per failed step (default 12)",
+        "  --raw                also print each step's output",
+        "  --help, --version",
+        "",
+        "exit status: 0 verified, 1 a step failed, 2 refused or could not run,",
+        "             3 nothing failed but the change is not verified (missing tools, no checks)"
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Turns on the switch called `name`; false when there is no such switch.
+pub fn set_switch(name: str, mut o: Options) -> bool {
+    if name == "--list" {
+        o.list = true
+    } else if name == "--typecheck" {
+        o.typecheck = true
+    } else if name == "--full" {
+        o.full = true
+    } else if name == "--write" {
+        o.write = true
+    } else if name == "--approve-write" {
+        o.approve_write = true
+    } else if name == "--trust-repo-config" {
+        o.trust_config = true
+    } else if name == "--no-tests" {
+        o.no_tests = true
+    } else if name == "--raw" {
+        o.raw = true
+    } else if name == "--json" {
+        o.json = true
+    } else if name == "--format-check" {
+        o.format_check = true
+    } else if name == "--help" || name == "-h" {
+        o.help = true
+    } else if name == "--version" {
+        o.version = true
+    } else {
+        return false
+    }
+    true
+}
+
+pub fn takes_value(name: str) -> bool {
+    let names: Vec<str> = ["--repo", "--base", "--files", "--test-cmd", "--timeout", "--max-diag", "--log-dir"]
+    names.contains(name)
+}
+
+pub fn parse_count(name: str, value: str, low: u64, high: u64) -> u64 fails { Fatal } {
+    let n: u64 = std.num.parse_u64(value) catch {
+        std.Malformed { .. } => fail Fatal { code: EXIT_USAGE, message: "$name expects a whole number" }
+        std.Overflow { .. } => fail Fatal { code: EXIT_USAGE, message: "$name is too large" }
+    }
+    if n < low || n > high {
+        fail Fatal { code: EXIT_USAGE, message: "$name must be between $low and $high" }
+    }
+    n
+}
+
+/// Stores one option value.
+pub fn set_value(name: str, value: str, mut o: Options) fails { Fatal } {
+    if value.is_empty() {
+        fail Fatal { code: EXIT_USAGE, message: "$name expects a non-empty value" }
+    }
+    if name == "--repo" {
+        o.repo = value.clone()
+    } else if name == "--base" {
+        o.base = value.clone()
+    } else if name == "--files" {
+        o.files.push(value.clone())
+    } else if name == "--test-cmd" {
+        o.test_cmd = value.clone()
+    } else if name == "--log-dir" {
+        o.log_dir = value.clone()
+    } else if name == "--timeout" {
+        o.timeout_s = parse_count(name, value, 1, 86400)?
+    } else {
+        o.max_diag = parse_count(name, value, 0, 1000)?
+    }
+}
+
+/// Refuses combinations whose result would be misleading.
+pub fn validate_options(o: Options) fails { Fatal } {
+    if !o.files.is_empty() && !o.base.is_empty() {
+        fail Fatal { code: EXIT_USAGE, message: "--files and --base cannot be combined" }
+    }
+    if o.no_tests && !o.test_cmd.is_empty() {
+        fail Fatal { code: EXIT_USAGE, message: "--no-tests and --test-cmd cannot be combined" }
+    }
+    if o.base.starts_with("-") {
+        fail Fatal { code: EXIT_USAGE, message: "--base expects a commit, not an option" }
+    }
+    if o.write && !o.approve_write && !o.list {
+        fail Fatal { code: EXIT_USAGE, message: "REFUSED --write modifies files; re-run with --approve-write to approve" }
+    }
+}
+
+/// Parses arguments after the program name. `--opt=value` and `--opt value` both work.
+pub fn parse_options(args: Vec<str>) -> Options fails { Fatal } {
+    let o = Options {}
+    let i: u64 = 0
+    while i < args.len() {
+        let token = args[i].clone()
+        i += 1
+        let name = token.clone()
+        let attached = false
+        let value = ""
+        if token.starts_with("--") {
+            let eq = token.find("=") ?? token.len()
+            if eq < token.len() {
+                attached = true
+                name = token[0..eq].clone()
+                value = token[(eq + 1)..token.len()].clone()
+            }
+        }
+        if set_switch(name, mut o) {
+            if attached {
+                fail Fatal { code: EXIT_USAGE, message: "$name takes no value" }
+            }
+            continue
+        }
+        if !takes_value(name) {
+            let shown = clean_line(token)
+            fail Fatal { code: EXIT_USAGE, message: "unsupported argument: $shown (see --help)" }
+        }
+        if !attached {
+            if i >= args.len() || args[i].starts_with("-") {
+                fail Fatal { code: EXIT_USAGE, message: "$name expects a value" }
+            }
+            value = args[i].clone()
+            i += 1
+        }
+        set_value(name, value, mut o)?
+        if name == "--files" {
+            while i < args.len() && !args[i].starts_with("-") {
+                set_value(name, args[i], mut o)?
+                i += 1
+            }
+        }
+    }
+    if !o.help && !o.version { validate_options(o)? }
+    o
+}
