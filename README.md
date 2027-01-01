@@ -1,12 +1,16 @@
-# agent-check (native)
+<h1 align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="banner-dark.svg">
+    <img src="banner-light.svg" alt="agent-check" width="100%">
+  </picture>
+</h1>
 
-`agent-check` checks the files you changed before you hand work over. It asks git
-what changed, runs the linters and focused tests that apply, and prints one line
-per step. Full output goes to private log files.
+`agent-check` looks at your Git diff, runs linters and matching tests for Python,
+JavaScript, TypeScript and Rust, and shows you what failed. Full logs stay on disk.
 
-This is a native program written in [Blood](https://github.com/anomalyco/blood).
-It has no Python runtime, no C bridge and no package dependencies. It does not
-replace your project's CI.
+Run `agent-check --list` to see the plan first. If you use a coding agent, give it
+[the skill](SKILL.md) so it knows when to run checks and how to report skipped work.
+Focused tests match by filename, so keep your full CI suite.
 
 ```text
 $ agent-check
@@ -25,7 +29,8 @@ The example shows the format; its values are illustrative.
 
 ## Build and install
 
-You need Blood 0.0.26, Clang 16 or newer, and git at run time. If Clang is not on
+The Linux x86-64 build uses [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26)
+and Clang 16 or newer. You need Git and your project’s tools at runtime. If Clang is not on
 `PATH`, set `BLOOD_CC` to it. From this directory:
 
 ```sh
@@ -152,17 +157,12 @@ a repository you do not trust, run agent-check in a container or virtual machine
 `skip` accepts `git-diff-check`, `oxlint`, `oxfmt`, `ruff`, `ruff-format`,
 `cargo-fmt`, `cargo-check`, `tsc` and `ty`.
 
-## Differences from the Python version
+## When checks can’t run
 
-- Missing tools and unverified changes exit 3. The Python version exits 0.
-- Invalid trusted config stops the run instead of being dropped with a warning.
-- A `--base` that is not a commit stops the run instead of being ignored.
-- `{files}` with no matching tests is `MISSING`; the command is not run.
-- Matching JS tests with no vitest or jest script are `MISSING`, not `SKIP`.
-- pytest or Cargo runs that find no tests are not passes.
-- `--files` with `--base`, and `--no-tests` with `--test-cmd`, are refused.
-- Cargo steps need an existing `Cargo.lock`, so Cargo never writes one for you.
-- Cargo workspaces below the repository root are found.
+- A test command with `{files}` but no matching tests reports `MISSING`.
+- Matching JavaScript tests without a Vitest or Jest script also report `MISSING`.
+- A pytest or Cargo run that finds no tests does not count as a pass.
+- Cargo needs an existing `Cargo.lock`. Checks won’t create one for you.
 
 ## Limits
 
