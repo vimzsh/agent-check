@@ -1,0 +1,258 @@
+/// Which files changed: git state, `--base`, or `--files`.
+namespace agentcheck
+
+@derive(Copy, Eq)
+pub enum Lang { Js, Py, Rs, Other }
+
+/// The checker family for a path, by suffix.
+pub fn lang_of(path: str) -> Lang {
+    let ext = suffix(path)
+    let js: Vec<str> = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts"]
+    if js.contains(ext) { return .Js }
+    if ext == ".py" { return .Py }
+    if ext == ".rs" { return .Rs }
+    .Other
+}
+
+/// The repository under check. `git` is empty when the directory is not a git work tree.
+pub struct Repo {
+    root: str
+    git: str
+}
+
+/// Paths named by git. `paths` are tracked changes; `sources` are the old names of renames.
+pub struct Names {
+    paths: Vec<str> = Vec.new()
+    sources: Vec<str> = Vec.new()
+    untracked: Vec<str> = Vec.new()
+}
+
+/// Everything that changed, sorted. Only `files` are given to checkers. `generated` holds
+/// untracked paths in generated directories.
+pub struct Changes {
+    files: Vec<str> = Vec.new()
+    gone: Vec<str> = Vec.new()
+    special: Vec<str> = Vec.new()
+    generated: Vec<str> = Vec.new()
+    ignored: Vec<str> = Vec.new()
+}
+
+/// True when a path sits in a directory that tools generate.
+pub fn is_generated(path: str) -> bool {
+    let names: Vec<str> = ["__pycache__", ".pytest_cache", ".ruff_cache", "node_modules", "target", ".venv", ".git"]
+    for name in names {
+        if has_component(path, name) { return true }
+    }
+    false
+}
+
+/// Parses `git status --porcelain=v1 -z`. A rename or copy record is followed by its source.
+pub fn parse_status(out: str) -> Names fails { Fatal } {
+    let parts = split_nul(out)
+    let names = Names {}
+    let i: u64 = 0
+    while i < parts.len() {
+        let entry = parts[i].clone()
+        i += 1
+        if entry.len() < 4 || entry.byte(2) != ' ' {
+            fail Fatal { code: EXIT_USAGE, message: "git status printed a record agent-check does not understand" }
+        }
+        let x = entry.byte(0)
+        let y = entry.byte(1)
+        if x == '?' {
+            names.untracked.push(entry[3..entry.len()].clone())
+            continue
+        }
+        names.paths.push(entry[3..entry.len()].clone())
+        let renamed = x == 'R' || y == 'R'
+        if renamed || x == 'C' || y == 'C' {
+            if i >= parts.len() {
+                fail Fatal { code: EXIT_USAGE, message: "git status printed a rename without its source" }
+            }
+            if renamed { names.sources.push(parts[i].clone()) }
+            i += 1
+        }
+    }
+    names
+}
+
+/// Parses `git diff --name-status -z`: a status, then one path, or two for renames and copies.
+pub fn parse_name_status(out: str) -> Names fails { Fatal } {
+    let parts = split_nul(out)
+    let names = Names {}
+    let i: u64 = 0
+    while i < parts.len() {
+        let status = parts[i].clone()
+        let renamed = status.starts_with("R")
+        let pair = renamed || status.starts_with("C")
+        let width: u64 = if pair { 3 } else { 2 }
+        if i + width > parts.len() {
+            fail Fatal { code: EXIT_USAGE, message: "git diff printed a record agent-check does not understand" }
+        }
+        if renamed { names.sources.push(parts[i + 1].clone()) }
+        names.paths.push(parts[i + width - 1].clone())
+        i += width
+    }
+    names
+}
+
+/// Runs git in `root` without optional locks or repository-configured helper programs.
+pub fn run_git(git: str, root: str, args: Vec<str>) -> Capture needs { std.sys.Process, std.sys.Env } fails { Fatal } {
+    let argv: Vec<str> = [git.clone(), "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", root.clone()]
+    for arg in args {
+        argv.push(arg.clone())
+    }
+    capture(argv, root, 60)?
+}
+
+/// The first line of an error message, safe to print.
+pub fn first_line(text: str) -> str {
+    for line in text.lines() {
+        if !line.trim().is_empty() { return clip(clean_line(line), 300) }
+    }
+    "no message"
+}
+
+/// Finds the work tree that holds `dir`. Outside git, only `--files` runs can continue.
+pub fn open_repo(dir: str, has_files: bool) -> Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fatal } {
+    let start = real_path(dir)?
+    let state = path_state(start)?
+    if !(state is .Directory) {
+        let shown = clean_line(dir)
+        fail Fatal { code: EXIT_USAGE, message: "--repo is not a directory: $shown" }
+    }
+    let git = find_on_path("git") ?? ""
+    if git.is_empty() {
+        if has_files { return Repo { root: start, git: "" } }
+        fail Fatal { code: EXIT_USAGE, message: "git is not on PATH; use --files to check without it" }
+    }
+    let top = run_git(git, start, ["rev-parse", "--show-toplevel"])?
+    if top.ok {
+        let text = output_text(top, "the repository path")?
+        let path = if text.ends_with("\n") { text[0..(text.len() - 1)].clone() } else { text.clone() }
+        if !path.is_empty() {
+            return Repo { root: real_path(path)?, git: git }
+        }
+    }
+    if has_files { return Repo { root: start, git: "" } }
+    let why = first_line(top.stderr)
+    fail Fatal { code: EXIT_USAGE, message: "not a usable git work tree: $why" }
+}
+
+/// The commit id of `reference`, or an empty string when it names no commit.
+pub fn commit_id(repo: Repo, reference: str) -> str needs { std.sys.Process, std.sys.Env } fails { Fatal } {
+    let done = run_git(repo.git, repo.root, ["rev-parse", "--verify", "--quiet", "$reference^{commit}"])?
+    if !done.ok { return "" }
+    let text = output_text(done, "a commit id")?
+    text.trim()
+}
+
+/// Sorts one path into `changes` by what is on disk now. Only untracked paths can be left out as
+/// generated: a tracked `src/target/mod.py` is source, whatever its directory is called.
+pub fn place_path(root: str, path: str, ignore: Vec<str>, tracked: bool, mut changes: Changes) needs { std.sys.Fs } fails { Fatal } {
+    if !tracked && is_generated(path) {
+        changes.generated.push(path.clone())
+        return
+    }
+    for pattern in ignore {
+        if glob_match(pattern, path) {
+            changes.ignored.push(path.clone())
+            return
+        }
+    }
+    if path.starts_with("-") {
+        let shown = clean_line(path)
+        fail Fatal { code: EXIT_USAGE, message: "not a regular in-repo input: '${shown}'" }
+    }
+    let state = path_state(join_rel(root, path))?
+    match state {
+        .Regular => changes.files.push(path.clone())
+        .Gone => changes.gone.push(path.clone())
+        _ => changes.special.push(path.clone())
+    }
+}
+
+/// Changed paths from git: work tree and index, plus everything since `base_id` when given.
+pub fn git_changes(repo: Repo, base_id: str, ignore: Vec<str>) -> Changes needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fatal } {
+    let tracked: Vec<str> = []
+    if !base_id.is_empty() {
+        let diff = run_git(repo.git, repo.root, ["diff", "--no-ext-diff", "--name-status", "-z", "-M", base_id.clone(), "--"])?
+        if !diff.ok {
+            let why = first_line(diff.stderr)
+            fail Fatal { code: EXIT_USAGE, message: "git diff failed: $why" }
+        }
+        let found = parse_name_status(output_text(diff, "git diff output")?)?
+        tracked.append_cloned(found.paths)
+        tracked.append_cloned(found.sources)
+    }
+    let status = run_git(repo.git, repo.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all"])?
+    if !status.ok {
+        let why = first_line(status.stderr)
+        fail Fatal { code: EXIT_USAGE, message: "git status failed: $why" }
+    }
+    let found = parse_status(output_text(status, "git status output")?)?
+    tracked.append_cloned(found.paths)
+    tracked.append_cloned(found.sources)
+    tracked.sort()
+    tracked.dedup()
+    let changes = Changes {}
+    for path in tracked {
+        place_path(repo.root, path, ignore, true, mut changes)?
+    }
+    // After `git rm --cached` a path is both a tracked deletion and untracked: it counts as tracked.
+    for path in found.untracked {
+        if tracked.contains(path) { continue }
+        place_path(repo.root, path, ignore, false, mut changes)?
+    }
+    changes.files.sort()
+    changes.gone.sort()
+    changes.special.sort()
+    changes.generated.sort()
+    changes.ignored.sort()
+    changes
+}
+
+/// Why a change with nothing left to check is not a clean tree, or an empty string when it is one.
+pub fn left_out_reason(changes: Changes) -> str {
+    if changes.generated.is_empty() && changes.ignored.is_empty() { return "" }
+    if changes.generated.is_empty() { return "every changed file is ignored by trusted config" }
+    if changes.ignored.is_empty() { return "every changed file is untracked in a generated directory" }
+    "every changed file is untracked in a generated directory or ignored by trusted config"
+}
+
+/// Checks one `--files` operand: a regular file whose real path is inside the repository.
+pub fn explicit_file(root: str, file: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    let candidate = if file.starts_with("/") { file.clone() } else { "$root/$file" }
+    let shown = clean_line(file)
+    let state = path_state(candidate)?
+    if state is .Regular {
+        let inside = relative_to(root, real_path(candidate)?) ?? ""
+        if !inside.is_empty() && !inside.starts_with("-") { return inside }
+    }
+    fail Fatal { code: EXIT_USAGE, message: "not a regular in-repo input: '${shown}'" }
+}
+
+/// The `--files` operands, checked and sorted.
+pub fn explicit_changes(root: str, files: Vec<str>, ignore: Vec<str>) -> Changes needs { std.sys.Fs } fails { Fatal } {
+    let changes = Changes {}
+    for file in files {
+        let path = explicit_file(root, file)?
+        let skipped = false
+        for pattern in ignore {
+            if glob_match(pattern, path) { skipped = true }
+        }
+        if skipped { changes.ignored.push(path) } else { changes.files.push(path) }
+    }
+    changes.files.sort()
+    changes.files.dedup()
+    changes
+}
+
+/// The paths of one language, in order.
+pub fn of_lang(paths: Vec<str>, lang: Lang) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in paths {
+        if lang_of(path) == lang { out.push(path.clone()) }
+    }
+    out
+}

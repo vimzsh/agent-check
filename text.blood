@@ -1,0 +1,449 @@
+/// Pure text helpers: record splitting, paths, globbing, shell quoting, log digests.
+namespace agentcheck
+
+/// A refusal or internal error that stops the run. `code` is the process exit status.
+pub struct Fatal {
+    code: u8
+    message: str
+}
+
+/// Splits NUL-terminated records, as `git ... -z` writes them.
+pub fn split_nul(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let start: u64 = 0
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            parts.push(s[start..i].clone())
+            start = i + 1
+        }
+    }
+    if start < s.len() {
+        parts.push(s[start..s.len()].clone())
+    }
+    parts
+}
+
+/// True when `s` holds a NUL byte, which no argv entry can carry.
+pub fn has_nul(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0 { return true }
+    }
+    false
+}
+
+/// The last path component.
+pub fn base_name(path: str) -> str {
+    let at = std.text.rfind(path, "/") catch { std.NotFound { .. } => return path.clone() }
+    path[(at + 1)..path.len()].clone()
+}
+
+/// Everything before the last `/`, or an empty string at the top level.
+pub fn dir_name(path: str) -> str {
+    let at = std.text.rfind(path, "/") catch { std.NotFound { .. } => return "" }
+    path[0..at].clone()
+}
+
+/// The last suffix with its dot (`.py`), or an empty string. A leading dot is not a suffix.
+pub fn suffix(path: str) -> str {
+    let name = base_name(path)
+    let at = std.text.rfind(name, ".") catch { std.NotFound { .. } => return "" }
+    if at == 0 { return "" }
+    name[at..name.len()].clone()
+}
+
+/// The file name without its last suffix.
+pub fn stem(path: str) -> str {
+    let name = base_name(path)
+    let cut = name.len() - suffix(name).len()
+    name[0..cut].clone()
+}
+
+/// True when one component of `path` is exactly `part`.
+pub fn has_component(path: str, part: str) -> bool {
+    for piece in path.split("/") {
+        if piece == part { return true }
+    }
+    false
+}
+
+/// `dir` joined to `name`, where an empty `dir` is the top level.
+pub fn join_rel(dir: str, name: str) -> str {
+    if dir.is_empty() { return name.clone() }
+    "$dir/$name"
+}
+
+/// `path` relative to `root`, when it is strictly inside.
+pub fn relative_to(root: str, path: str) -> Option<str> {
+    let prefix = if root == "/" { "/" } else { "$root/" }
+    if !path.starts_with(prefix) || path.len() == prefix.len() { return .None }
+    .Some(path[prefix.len()..path.len()].clone())
+}
+
+/// True when `path` is `root` or anything below it.
+pub fn is_inside(root: str, path: str) -> bool {
+    path == root || !relative_to(root, path).is_none()
+}
+
+/// A path that no tool can read as an option or a response file.
+pub fn arg_path(path: str) -> str {
+    if path.starts_with("-") || path.starts_with("@") { return "./$path" }
+    path.clone()
+}
+
+/// Appends each path to `argv` as one argument.
+pub fn add_paths(mut argv: Vec<str>, paths: Vec<str>) {
+    for path in paths {
+        argv.push(arg_path(path))
+    }
+}
+
+/// True for bytes a POSIX shell never treats specially.
+pub fn is_shell_safe(b: u8) -> bool {
+    if std.text.is_ascii_alnum(b) { return true }
+    b == '@' || b == '%' || b == '+' || b == '=' || b == ':' || b == ',' || b == '.' || b == '/' || b == '-' || b == '_'
+}
+
+/// One shell word that expands to exactly `s`.
+pub fn shell_quote(s: str) -> str {
+    if s.is_empty() { return "''" }
+    let safe = true
+    for i in 0..s.len() {
+        if !is_shell_safe(s.byte(i)) { safe = false }
+    }
+    if safe { return s.clone() }
+    let out = "'"
+    out.push(s.replace("'", "'\"'\"'"))
+    out.push("'")
+    out
+}
+
+/// Every word quoted for a shell and joined by spaces.
+pub fn shell_join(words: Vec<str>) -> str {
+    let out = ""
+    for word in words {
+        if !out.is_empty() { out.push(" ") }
+        out.push(shell_quote(word))
+    }
+    out
+}
+
+/// The end of the bracket class that opens at `at`, or 0 when it never closes.
+pub fn class_end(pattern: str, at: u64) -> u64 {
+    let i = at + 1
+    if i < pattern.len() && pattern.byte(i) == '!' { i += 1 }
+    if i < pattern.len() && pattern.byte(i) == ']' { i += 1 }
+    while i < pattern.len() {
+        if pattern.byte(i) == ']' { return i }
+        i += 1
+    }
+    0
+}
+
+/// Whether the class body `pattern[from..to]` accepts `b`.
+pub fn class_has(pattern: str, from: u64, to: u64, b: u8) -> bool {
+    let i = from
+    let negated = false
+    if i < to && pattern.byte(i) == '!' {
+        negated = true
+        i += 1
+    }
+    let hit = false
+    while i < to {
+        let low = pattern.byte(i)
+        if i + 2 < to && pattern.byte(i + 1) == '-' {
+            let high = pattern.byte(i + 2)
+            if b >= low && b <= high { hit = true }
+            i += 3
+        } else {
+            if b == low { hit = true }
+            i += 1
+        }
+    }
+    hit != negated
+}
+
+/// One matched pattern element: the text bytes it takes (0 is a miss) and the next pattern offset.
+@derive(Copy)
+pub struct GlobStep {
+    width: u64
+    next: u64
+}
+
+/// Matches the single pattern element at `p` against the text at `t`.
+pub fn glob_step(pattern: str, p: u64, text: str, t: u64) -> GlobStep {
+    if p >= pattern.len() { return GlobStep { width: 0, next: p } }
+    let c = pattern.byte(p)
+    if c == '?' {
+        return GlobStep { width: std.text.scalar_len(text.byte(t)), next: p + 1 }
+    }
+    if c == '[' {
+        let close = class_end(pattern, p)
+        if close > 0 {
+            let width: u64 = 0
+            if class_has(pattern, p + 1, close, text.byte(t)) { width = std.text.scalar_len(text.byte(t)) }
+            return GlobStep { width: width, next: close + 1 }
+        }
+    }
+    let same: u64 = if c == text.byte(t) { 1 } else { 0 }
+    GlobStep { width: same, next: p + 1 }
+}
+
+/// Python `fnmatch` rules: `*` also crosses `/`, plus `?`, `[seq]` and `[!seq]`.
+pub fn glob_match(pattern: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let starred = false
+    let star: u64 = 0
+    let mark: u64 = 0
+    while t < text.len() {
+        if p < pattern.len() && pattern.byte(p) == '*' {
+            starred = true
+            star = p
+            mark = t
+            p += 1
+            continue
+        }
+        let step = glob_step(pattern, p, text, t)
+        if step.width > 0 {
+            p = step.next
+            t += step.width
+            continue
+        }
+        if !starred { return false }
+        p = star + 1
+        mark += std.text.scalar_len(text.byte(mark))
+        t = mark
+    }
+    while p < pattern.len() && pattern.byte(p) == '*' {
+        p += 1
+    }
+    p == pattern.len()
+}
+
+/// The offset just past the terminal escape sequence that starts at `at`.
+pub fn escape_end(line: str, at: u64) -> u64 {
+    let n = line.len()
+    let i = at + 1
+    if i >= n { return n }
+    let kind = line.byte(i)
+    if kind == '[' {
+        i += 1
+        while i < n {
+            let c = line.byte(i)
+            i += 1
+            if c >= 64 && c <= 126 { return i }
+        }
+        return n
+    }
+    if kind == ']' {
+        i += 1
+        while i < n {
+            let c = line.byte(i)
+            if c == 7 { return i + 1 }
+            if c == 27 { return i }
+            i += 1
+        }
+        return n
+    }
+    if kind < 128 { i + 1 } else { i }
+}
+
+/// `line` without terminal escapes or control bytes, so tool output cannot drive the terminal.
+pub fn clean_line(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 0
+    while i < line.len() {
+        let c = line.byte(i)
+        if c == 27 {
+            i = escape_end(line, i)
+            continue
+        }
+        if c == 9 {
+            out.push_byte(32)
+        } else if c >= 32 && c != 127 {
+            out.push_byte(c)
+        }
+        i += 1
+    }
+    let text = std.text.from_utf8_lossy(out)
+    std.text.escape_term_hazards(text)
+}
+
+/// At most `max` bytes of `s`, cut between characters.
+pub fn clip(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    let cut = s.floor_char_boundary(max)
+    s[0..cut].clone()
+}
+
+/// `line` without `:12` and `:12:34` positions, so repeats of one message compare equal.
+pub fn strip_positions(line: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    let i: u64 = 0
+    let n = line.len()
+    while i < n {
+        let c = line.byte(i)
+        if c == ':' && i + 1 < n && std.text.is_ascii_digit(line.byte(i + 1)) {
+            i += 1
+            while i < n && std.text.is_ascii_digit(line.byte(i)) {
+                i += 1
+            }
+            continue
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// True when `lower` holds a lint code such as `e501` or `f841`.
+pub fn has_lint_code(lower: str) -> bool {
+    let i: u64 = 0
+    while i + 3 < lower.len() {
+        let c = lower.byte(i)
+        if c == 'e' || c == 'f' {
+            let a = std.text.is_ascii_digit(lower.byte(i + 1))
+            let b = std.text.is_ascii_digit(lower.byte(i + 2))
+            let d = std.text.is_ascii_digit(lower.byte(i + 3))
+            if a && b && d { return true }
+        }
+        i += 1
+    }
+    false
+}
+
+/// True when a log line looks like a finding rather than progress output.
+pub fn is_diagnostic(line: str) -> bool {
+    let lower = std.text.ascii_lower_str(line)
+    let words: Vec<str> = ["error", "warning", "fail", "panic", "cannot", "not found", "traceback"]
+    for word in words {
+        if lower.contains(word) { return true }
+    }
+    has_lint_code(lower)
+}
+
+/// The last `limit` non-blank lines.
+pub fn tail_lines(text: str, limit: u64) -> Vec<str> {
+    let kept: Vec<str> = []
+    for line in text.lines() {
+        let shown = clean_line(line)
+        if !shown.trim().is_empty() {
+            kept.push(clip(shown, 200))
+        }
+    }
+    let out: Vec<str> = []
+    let from: u64 = if kept.len() > limit { kept.len() - limit } else { 0 }
+    for i in from..kept.len() {
+        out.push(kept[i].clone())
+    }
+    out
+}
+
+/// Up to `limit` distinct findings from a failed step, or its last lines when none stand out.
+pub fn diagnostics(text: str, limit: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let keys: Vec<str> = []
+    for line in text.lines() {
+        if found.len() >= limit { break }
+        let shown = clean_line(line)
+        if shown.trim().is_empty() || !is_diagnostic(shown) { continue }
+        let key = clip(strip_positions(shown), 160)
+        if keys.contains(key) { continue }
+        keys.push(move key)
+        found.push(clip(shown, 200))
+    }
+    if found.is_empty() {
+        let few: u64 = if limit < 3 { limit } else { 3 }
+        return tail_lines(text, few)
+    }
+    found
+}
+
+/// How many lines are not blank.
+pub fn count_lines(text: str) -> u64 {
+    let n: u64 = 0
+    for line in text.lines() {
+        if !line.trim().is_empty() { n += 1 }
+    }
+    n
+}
+
+/// Tests that `cargo test` says it ran, or `.None` when it printed no `running N tests` line.
+pub fn cargo_test_count(text: str) -> Option<u64> {
+    let total: u64 = 0
+    let seen = false
+    for line in text.lines() {
+        if !line.starts_with("running ") { continue }
+        let words = line.split(" ")
+        if words.len() < 3 || !words[2].starts_with("test") { continue }
+        let n: u64 = std.num.parse_u64(words[1]) catch {
+            std.Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        seen = true
+        total += n
+    }
+    if seen { .Some(total) } else { .None }
+}
+
+/// The `edition = "..."` value of a `Cargo.toml`, or `2021`. Used only when cargo cannot say.
+pub fn manifest_edition(text: str) -> str {
+    for line in text.lines() {
+        let bare = line.trim()
+        if !bare.starts_with("edition") { continue }
+        let open = bare.find("\"") catch { std.NotFound { .. } => continue }
+        if open + 5 >= bare.len() { continue }
+        let digits = true
+        for i in (open + 1)..(open + 5) {
+            if !std.text.is_ascii_digit(bare.byte(i)) { digits = false }
+        }
+        if digits && bare.byte(open + 5) == '"' {
+            return bare[(open + 1)..(open + 5)].clone()
+        }
+    }
+    "2021"
+}
+
+/// Milliseconds as seconds with one decimal.
+pub fn seconds_short(ms: u64) -> str {
+    let whole = ms / 1000
+    let tenth = (ms % 1000) / 100
+    "$whole.$tenth"
+}
+
+/// Milliseconds as a JSON number of seconds with two decimals.
+pub fn seconds_json(ms: u64) -> str {
+    let whole = ms / 1000
+    let frac = pad2((ms % 1000) / 10)
+    "$whole.$frac"
+}
+
+/// `n` with at least two digits.
+pub fn pad2(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}
+
+/// `name` reduced to bytes that are safe in a file name.
+pub fn slug(name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(name.len())
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if std.text.is_ascii_alnum(c) || c == '.' || c == '_' || c == '-' {
+            out.push_byte(c)
+        } else {
+            out.push_byte('-')
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// `2026-12-31T10:20:30.5Z` as `20261231T102030`.
+pub fn compact_stamp(rfc3339: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(16)
+    for i in 0..rfc3339.len() {
+        if out.len() >= 15 { break }
+        let c = rfc3339.byte(i)
+        if std.text.is_ascii_digit(c) || c == 'T' { out.push_byte(c) }
+    }
+    std.text.from_utf8_lossy(out)
+}

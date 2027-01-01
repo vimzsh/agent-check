@@ -1,0 +1,222 @@
+/// Tests against the real file system and real processes. Run them with the native engine.
+namespace agentcheck
+
+priv fn make_session(root: str, log_dir: str, timeout_s: u64) -> Session {
+    Session {
+        root: root.clone(),
+        log_dir: log_dir.clone(),
+        scratch: log_dir.clone(),
+        timeout_s: timeout_s,
+        max_diag: 12,
+        raw: false,
+    }
+}
+
+/// True when `open_session` refuses to start.
+priv fn session_refused(options: Options, root: str, temp: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    try {
+        let _ = open_session(options, root, temp)?
+        false
+    } catch {
+        Fatal { .. } => true
+    }
+}
+
+test "host: only untracked paths are left out as generated" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        std.sys.Fs.make_dir_all("$root/src/target")?
+        std.sys.write_text("$root/src/target/mod.py", "X = 1\n")?
+        let tracked = Changes {}
+        place_path(root, "src/target/mod.py", [], true, mut tracked)?
+        place_path(root, "src/target/gone.py", [], true, mut tracked)?
+        assert tracked.files.len() == 1 && tracked.files[0] == "src/target/mod.py"
+        assert tracked.gone.len() == 1
+        assert tracked.generated.is_empty()
+        let untracked = Changes {}
+        place_path(root, "src/target/mod.py", [], false, mut untracked)?
+        assert untracked.files.is_empty()
+        assert untracked.generated.len() == 1
+        let named = explicit_changes(real_path(root)?, ["src/target/mod.py"], [])?
+        assert named.files.len() == 1
+        assert named.generated.is_empty()
+    }
+}
+
+test "host: each run gets its own private directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = real_path(temp.path())?
+        let one = create_run_dir(base, "a repo")?
+        let two = create_run_dir(base, "a repo")?
+        assert one != two
+        assert dir_name(one) == base && dir_name(two) == base
+        assert (std.sys.Fs.lstat(one)?.mode & SHARED_BITS) == 0
+        assert (std.sys.Fs.lstat(two)?.mode & SHARED_BITS) == 0
+    }
+}
+
+test "host: sessions stay outside the repository and need a new log directory" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = real_path(temp.path())?
+        let root = "$base/repo"
+        let scratch = "$base/tmp"
+        std.sys.Fs.make_dir_all("$root/tmp")?
+        std.sys.Fs.make_dir_all(scratch)?
+        assert session_refused(Options {}, root, root)
+        assert session_refused(Options {}, root, "$root/tmp")
+        assert session_refused(Options { log_dir: "$root/logs" }, root, scratch)
+        assert session_refused(Options { log_dir: "$root/tmp" }, root, scratch)
+
+        let logs = "$base/logs"
+        let first = open_session(Options { log_dir: logs.clone() }, root, scratch)?
+        assert first.log_dir == logs
+        assert (std.sys.Fs.lstat(logs)?.mode & SHARED_BITS) == 0
+        assert session_refused(Options { log_dir: logs.clone() }, root, scratch)
+
+        let second = open_session(Options {}, root, scratch)?
+        assert dir_name(second.log_dir) == scratch
+        assert first.scratch != second.scratch
+        assert (std.sys.Fs.lstat(second.scratch)?.mode & SHARED_BITS) == 0
+    }
+}
+
+test "host: caches are deleted without following symlinks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path().clone()
+        std.sys.Fs.make_dir_all("$base/cache/deep")?
+        std.sys.Fs.make_dir_all("$base/keep")?
+        std.sys.write_text("$base/keep/file", "keep")?
+        std.sys.Fs.symlink("$base/keep", "$base/cache/deep/link")?
+        assert remove_tree("$base/cache")
+        assert path_state("$base/cache")? == PathState.Gone
+        assert std.sys.Fs.read_text("$base/keep/file")? == "keep"
+    }
+}
+
+test "host: private files and directories" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path().clone()
+        let dir = "$base/logs"
+        create_private_dir(dir)?
+        let reused = try {
+            create_private_dir(dir)?
+            true
+        } catch {
+            Fatal { .. } => false
+        }
+        assert !reused
+        assert (std.sys.Fs.lstat(dir)?.mode & SHARED_BITS) == 0
+        let file = "$dir/one.log"
+        write_private(file, "first")?
+        write_private(file, "second")?
+        append_private(file, " line")?
+        assert (std.sys.Fs.lstat(file)?.mode & SHARED_BITS) == 0
+        let log = read_log(file)?
+        assert log.text == "second line"
+        assert !log.partial
+    }
+}
+
+test "host: private writes refuse symlinks" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = temp.path().clone()
+        std.sys.write_text("$base/victim", "keep")?
+        std.sys.Fs.symlink("$base/victim", "$base/link")?
+        let wrote = try {
+            write_private("$base/link", "overwrite")?
+            true
+        } catch {
+            Fatal { .. } => false
+        }
+        assert !wrote
+        assert std.sys.Fs.read_text("$base/victim")? == "keep"
+    }
+}
+
+test "host: explicit files stay inside the repository" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let base = real_path(temp.path())?
+        let root = "$base/repo"
+        std.sys.Fs.make_dir_all("$root/a dir")?
+        std.sys.write_text("$root/a dir/x y.py", "X = 1\n")?
+        std.sys.write_text("$base/outside.py", "X = 1\n")?
+        std.sys.Fs.symlink("$base/outside.py", "$root/link.py")?
+        assert explicit_file(root, "a dir/x y.py")? == "a dir/x y.py"
+        for bad in ["../outside.py", "link.py", "missing.py", "a dir"] {
+            let accepted = try {
+                let _ = explicit_file(root, bad)?
+                true
+            } catch {
+                Fatal { .. } => false
+            }
+            assert !accepted
+        }
+    }
+}
+
+test "host: the test index skips generated and nested trees" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        for dir in ["tests", "node_modules/pkg", "nested/.git", "nested/tests"] {
+            std.sys.Fs.make_dir_all("$root/$dir")?
+        }
+        for file in ["tests/test_a b.py", "tests/helper.py", "node_modules/pkg/x.test.js", "nested/tests/test_a.py"] {
+            std.sys.write_text("$root/$file", "")?
+        }
+        let index = index_tests(root)
+        assert index.files.len() == 1
+        assert index.files[0] == "tests/test_a b.py"
+        assert index.unreadable.is_empty()
+    }
+}
+
+test "host: steps report pass, fail, missing and timeout" {
+    provide { std.sys.Host } {
+        let temp = std.r#test.TempDir.with_prefix("agent-check")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let root = temp.path().clone()
+        let session = make_session(root, root, 1)
+        let report = Report {}
+        let passed = run_step(session, mut report, "pass", .All, ["/bin/sh", "-c", "echo out; echo err >&2"], root, [], .Plain)?
+        let failed = run_step(session, mut report, "fail", .All, ["/bin/sh", "-c", "echo error: boom; exit 7"], root, [], .Plain)?
+        let absent = run_step(session, mut report, "absent", .All, ["agent-check-no-such-tool"], root, [], .Plain)?
+        let slow = run_step(session, mut report, "slow", .All, ["/bin/sh", "-c", "sleep 20; exit 0"], root, [], .Plain)?
+        assert passed == Status.Pass
+        assert failed == Status.Fail
+        assert absent == Status.Missing
+        assert slow == Status.Fail
+        assert report.steps[1].exit == 7
+        assert report.steps[3].exit == 124
+        assert report.steps[3].millis < 10000
+        let log = read_log(report.steps[0].log)?
+        assert log.text == "out\nerr\n"
+    }
+}
+
+test "host: child environment keeps tools offline" {
+    provide { std.sys.Host } {
+        let env = child_env("/scratch", [("CI", "1")])
+        let has_offline = false
+        for entry in env {
+            if entry.starts_with("CARGO_NET_OFFLINE=") { has_offline = true }
+            assert !entry.starts_with("GIT_DIR=")
+        }
+        assert has_offline
+    }
+}

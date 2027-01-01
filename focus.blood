@@ -1,0 +1,153 @@
+/// Finding the tests that belong to changed files.
+namespace agentcheck
+
+/// Test files in the repository, sorted, plus directories that could not be read.
+pub struct TestIndex {
+    files: Vec<str> = Vec.new()
+    unreadable: Vec<str> = Vec.new()
+}
+
+/// `test_*.py` or `*_test.py`.
+pub fn is_py_test(path: str) -> bool {
+    let name = base_name(path)
+    if !name.ends_with(".py") { return false }
+    name.starts_with("test_") || name.ends_with("_test.py")
+}
+
+/// `*.test.*`, `*.spec.*`, or any script in a `__tests__` directory.
+pub fn is_js_test(path: str) -> bool {
+    if !(lang_of(path) == Lang.Js) { return false }
+    let inner = suffix(stem(path))
+    inner == ".test" || inner == ".spec" || has_component(dir_name(path), "__tests__")
+}
+
+/// The module stem a Python test covers: `calc` for `test_calc.py` and `calc_test.py`.
+pub fn py_test_subject(path: str) -> str {
+    let name = stem(path)
+    if name.starts_with("test_") { return name[5..name.len()].clone() }
+    if name.ends_with("_test") { return name[0..(name.len() - 5)].clone() }
+    name
+}
+
+/// The module stem a JavaScript test covers: `calc` for `calc.test.ts`.
+pub fn js_test_subject(path: str) -> str {
+    let name = stem(path)
+    let inner = suffix(name)
+    if inner == ".test" || inner == ".spec" { return stem(name) }
+    name
+}
+
+/// True when `path` is somewhere below `dir`; everything is below an empty `dir`.
+pub fn is_below(path: str, dir: str) -> bool {
+    if dir.is_empty() { return true }
+    path.starts_with("$dir/")
+}
+
+/// True for helpers that live beside tests, such as `tests/helpers.py` or `conftest.py`.
+pub fn is_test_support(path: str) -> bool {
+    let dir = dir_name(path)
+    base_name(path) == "conftest.py" || has_component(dir, "tests") || has_component(dir, "test")
+}
+
+/// Walks the repository once. Generated directories, nested repositories and symlinks are skipped.
+pub fn index_tests(root: str) -> TestIndex needs { std.sys.Fs } {
+    let index = TestIndex {}
+    let pending: Vec<str> = [""]
+    while !pending.is_empty() {
+        let dir = pending.try_pop() ?? ""
+        let listing = std.sys.Fs.list_lossless(join_rel(root, dir)) catch {
+            std.sys.IoError { .. } => {
+                index.unreadable.push(dir)
+                continue
+            }
+        }
+        let nested = false
+        if !dir.is_empty() {
+            for entry in listing.entries {
+                if entry.name == ".git" { nested = true }
+            }
+        }
+        if nested { continue }
+        for entry in listing.entries {
+            if entry.name == "." || entry.name == ".." { continue }
+            let path = if dir.is_empty() { entry.name.clone() } else { "$dir/${entry.name}" }
+            if (entry.kind is .Dir) {
+                if !is_generated(entry.name) { pending.push(path) }
+            } else if (entry.kind is .File) && (is_py_test(path) || is_js_test(path)) {
+                index.files.push(path)
+            }
+        }
+    }
+    index.files.sort()
+    index
+}
+
+/// Python tests for changed and deleted Python files: changed tests themselves, tests named after a
+/// changed module anywhere in the repository, and every test below a changed support file.
+pub fn py_focus(present: Vec<str>, gone: Vec<str>, index: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let subjects: Vec<str> = []
+    let folders: Vec<str> = []
+    for path in present {
+        if is_py_test(path) {
+            out.push(path.clone())
+        } else {
+            subjects.push(stem(path))
+            if is_test_support(path) { folders.push(dir_name(path)) }
+        }
+    }
+    for path in gone {
+        if is_py_test(path) { continue }
+        subjects.push(stem(path))
+        if is_test_support(path) { folders.push(dir_name(path)) }
+    }
+    for path in index {
+        if !is_py_test(path) { continue }
+        let wanted = subjects.contains(py_test_subject(path))
+        for folder in folders {
+            if is_below(path, folder) { wanted = true }
+        }
+        if wanted { out.push(path.clone()) }
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// JavaScript tests for one changed module: below its directory first, then anywhere by name.
+/// `index` files are too common for the wider search.
+pub fn js_tests_for(path: str, index: Vec<str>) -> Vec<str> {
+    let near: Vec<str> = []
+    let far: Vec<str> = []
+    let subject = stem(path)
+    let dir = dir_name(path)
+    for test_path in index {
+        if !is_js_test(test_path) || js_test_subject(test_path) != subject { continue }
+        if is_below(test_path, dir) { near.push(test_path.clone()) } else { far.push(test_path.clone()) }
+    }
+    if near.is_empty() && subject != "index" { return far }
+    near
+}
+
+/// JavaScript and TypeScript tests for changed and deleted files.
+pub fn js_focus(present: Vec<str>, gone: Vec<str>, index: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let modules: Vec<str> = []
+    for path in present {
+        if is_js_test(path) { out.push(path.clone()) } else { modules.push(path.clone()) }
+    }
+    for path in gone {
+        if !is_js_test(path) { modules.push(path.clone()) }
+    }
+    for path in modules {
+        out.append_cloned(js_tests_for(path, index))
+        if !is_test_support(path) { continue }
+        let folder = dir_name(path)
+        for test_path in index {
+            if is_js_test(test_path) && is_below(test_path, folder) { out.push(test_path.clone()) }
+        }
+    }
+    out.sort()
+    out.dedup()
+    out
+}

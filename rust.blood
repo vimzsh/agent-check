@@ -1,0 +1,198 @@
+/// Mapping changed Rust files to Cargo packages.
+namespace agentcheck
+
+/// One package from `cargo metadata`, with its integration test targets.
+pub struct Crate {
+    manifest: str
+    name: str
+    edition: str
+    workspace: str
+    test_paths: Vec<str>
+    test_names: Vec<str>
+}
+
+/// The changed packages of one Cargo workspace. `tests` names the integration tests to run when
+/// `tests_only` says that nothing else in the workspace changed.
+pub struct CargoUnit {
+    workspace: str
+    packages: Vec<str>
+    tests: Vec<str>
+    tests_only: bool
+}
+
+/// Files that one rustfmt call can check.
+pub struct EditionGroup {
+    edition: str
+    files: Vec<str>
+}
+
+/// `orphans` are changed files in no package; `broken` are manifests `cargo metadata` refused.
+pub struct RustPlan {
+    units: Vec<CargoUnit> = Vec.new()
+    editions: Vec<EditionGroup> = Vec.new()
+    orphans: Vec<str> = Vec.new()
+    broken: Vec<str> = Vec.new()
+}
+
+/// A string member of a JSON object, or an empty string.
+pub fn json_member_text(value: std.json.Value, key: str) -> str {
+    let found = value.get(key) catch { std.NotFound { .. } => return "" }
+    if found is .Str(text) { return text.clone() }
+    ""
+}
+
+/// An array member of a JSON object, or an empty list.
+pub fn json_member_list(value: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let found = value.get(key) catch { std.NotFound { .. } => return out }
+    if found is .List(items) {
+        for i in 0..items.len() {
+            out.push(items.get(i).clone())
+        }
+    }
+    out
+}
+
+/// Reads the packages out of `cargo metadata --no-deps --format-version 1`.
+pub fn parse_metadata(text: str) -> Vec<Crate> fails { std.json.Bad } {
+    let value = std.json.decode_value_bytes(text, 64)?
+    let workspace = json_member_text(value, "workspace_root")
+    let crates: Vec<Crate> = []
+    for package in json_member_list(value, "packages") {
+        let paths: Vec<str> = []
+        let names: Vec<str> = []
+        for target in json_member_list(package, "targets") {
+            let kinds = string_list(target.get("kind") ?? std.json.Value.Null) ?? []
+            if kinds.contains("test") {
+                paths.push(json_member_text(target, "src_path"))
+                names.push(json_member_text(target, "name"))
+            }
+        }
+        crates.push(Crate {
+            manifest: json_member_text(package, "manifest_path"),
+            name: json_member_text(package, "name"),
+            edition: json_member_text(package, "edition"),
+            workspace: workspace.clone(),
+            test_paths: paths,
+            test_names: names,
+        })
+    }
+    crates
+}
+
+/// The closest `Cargo.toml` at or above a file, inside the repository. Empty when there is none.
+pub fn nearest_manifest(root: str, file: str) -> str needs { std.sys.Fs } {
+    let dir = dir_name(file)
+    let more = true
+    while more {
+        let candidate = join_rel(root, join_rel(dir, "Cargo.toml"))
+        if is_file(candidate) { return candidate }
+        if dir.is_empty() {
+            more = false
+        } else {
+            let above = dir_name(dir)
+            dir = move above
+        }
+    }
+    ""
+}
+
+/// The position of the package whose manifest is `manifest`.
+pub fn crate_at(crates: Vec<Crate>, manifest: str) -> Option<u64> {
+    for i in 0..crates.len() {
+        if crates[i].manifest == manifest { return .Some(i) }
+    }
+    .None
+}
+
+/// Adds `file` to the rustfmt group for `edition`.
+pub fn add_edition(mut plan: RustPlan, edition: str, file: str) {
+    for i in 0..plan.editions.len() {
+        if plan.editions[i].edition == edition {
+            plan.editions[i].files.push(file.clone())
+            return
+        }
+    }
+    let files: Vec<str> = [file.clone()]
+    plan.editions.push(EditionGroup { edition: edition.clone(), files: files })
+}
+
+/// Adds one changed file's package to its workspace unit.
+pub fn add_to_unit(mut plan: RustPlan, owner: Crate, path: str) {
+    let slot = plan.units.len()
+    for i in 0..plan.units.len() {
+        if plan.units[i].workspace == owner.workspace { slot = i }
+    }
+    if slot == plan.units.len() {
+        plan.units.push(CargoUnit { workspace: owner.workspace.clone(), packages: [], tests: [], tests_only: true })
+    }
+    if !plan.units[slot].packages.contains(owner.name) {
+        plan.units[slot].packages.push(owner.name.clone())
+    }
+    let matched = false
+    for i in 0..owner.test_paths.len() {
+        if owner.test_paths[i] == path {
+            matched = true
+            if !plan.units[slot].tests.contains(owner.test_names[i]) {
+                plan.units[slot].tests.push(owner.test_names[i].clone())
+            }
+        }
+    }
+    if !matched { plan.units[slot].tests_only = false }
+}
+
+/// Text of a manifest, or an empty string when there is no such file. A manifest that exists but
+/// cannot be read stops the run.
+pub fn manifest_text(path: str) -> str needs { std.sys.Fs } fails { Fatal } {
+    if path.is_empty() || !is_file(path) { return "" }
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            let shown = clean_line(path)
+            fail Fatal { code: EXIT_USAGE, message: "cannot read $shown: $kind" }
+        }
+        std.Malformed { .. } => {
+            let shown = clean_line(path)
+            fail Fatal { code: EXIT_USAGE, message: "$shown is not UTF-8" }
+        }
+    }
+}
+
+/// Groups changed and deleted Rust files by workspace and edition. With no `cargo`, only the
+/// editions are known.
+pub fn plan_rust(root: str, cargo: str, present: Vec<str>, gone: Vec<str>) -> RustPlan needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Fatal } {
+    let plan = RustPlan {}
+    let crates: Vec<Crate> = []
+    let asked: Vec<str> = []
+    let touched = present.clone()
+    touched.append_cloned(gone)
+    for file in touched {
+        let manifest = nearest_manifest(root, file)
+        let is_present = present.contains(file)
+        if !manifest.is_empty() && !cargo.is_empty() && !asked.contains(manifest) && crate_at(crates, manifest).is_none() {
+            asked.push(manifest.clone())
+            let done = capture([cargo.clone(), "metadata", "--no-deps", "--format-version", "1", "--manifest-path", manifest.clone()], dir_name(manifest), 120)?
+            if done.ok {
+                let text = output_text(done, "cargo metadata output")?
+                let more = parse_metadata(text) catch {
+                    std.json.Bad { .. } => fail Fatal { code: EXIT_USAGE, message: "cargo metadata did not print valid JSON" }
+                }
+                crates.append_move(move more)
+            } else {
+                plan.broken.push(manifest.clone())
+            }
+        }
+        let owner = crate_at(crates, manifest)
+        if owner is .Some(at) {
+            let edition = crates[at].edition.clone()
+            if is_present { add_edition(mut plan, edition, file) }
+            add_to_unit(mut plan, crates[at], join_rel(root, file))
+            continue
+        }
+        if is_present {
+            let edition = manifest_edition(manifest_text(manifest)?)
+            add_edition(mut plan, edition, file)
+        }
+        if !plan.broken.contains(manifest) { plan.orphans.push(file.clone()) }
+    }
+    plan
+}

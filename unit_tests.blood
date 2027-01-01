@@ -1,0 +1,298 @@
+/// Pure tests: no files, processes or environment. They run on both test engines.
+namespace agentcheck
+
+/// The exit status and message a refused command line produces, or 0 when it is accepted.
+priv fn refusal(args: Vec<str>) -> u8 {
+    try {
+        let _ = parse_options(args)?
+        0
+    } catch {
+        Fatal { code, .. } => code
+    }
+}
+
+priv fn config_refusal(text: str) -> str {
+    try {
+        let _ = parse_config(text)?
+        ""
+    } catch {
+        Fatal { message, .. } => message.clone()
+    }
+}
+
+priv fn sample_step(area: Area, status: Status) -> Step {
+    Step { name: "sample", area: area, status: status, ran: true }
+}
+
+test "unit: paths" {
+    assert suffix("a b/calc.py") == ".py"
+    assert suffix(".gitignore") == ""
+    assert suffix("dir.d/Makefile") == ""
+    assert stem("src/calc.test.ts") == "calc.test"
+    assert base_name("a/b.py") == "b.py"
+    assert dir_name("a/b/c.py") == "a/b"
+    assert dir_name("c.py") == ""
+    assert has_component("a/tests/b.py", "tests")
+    assert !has_component("a/mytests/b.py", "tests")
+    assert relative_to("/r", "/r/a.py") == .Some("a.py")
+    assert relative_to("/r", "/rest/a.py").is_none()
+    assert relative_to("/r", "/r/").is_none()
+    assert arg_path("-x.py") == "./-x.py"
+    assert arg_path("@x.py") == "./@x.py"
+    assert arg_path("x.py") == "x.py"
+}
+
+test "unit: globs follow fnmatch" {
+    assert glob_match("*.md", "docs/deep/a.md")
+    assert glob_match("a?c.py", "abc.py")
+    assert !glob_match("a?c.py", "ac.py")
+    assert glob_match("[a-c]x", "bx")
+    assert !glob_match("[!a-c]x", "bx")
+    assert glob_match("[", "[")
+    assert glob_match("gen/*", "gen/x/y.py")
+    assert !glob_match("gen/*", "src/gen.py")
+    assert glob_match("?.py", "é.py")
+    assert glob_match("**", "")
+}
+
+test "unit: shell quoting" {
+    assert shell_quote("a/b.py") == "a/b.py"
+    assert shell_quote("a b.py") == "'a b.py'"
+    assert shell_quote("a'b") == "'a'\"'\"'b'"
+    assert shell_quote("$(id).py") == "'$(id).py'"
+    assert shell_quote("") == "''"
+    assert shell_join(["a", "b c"]) == "a 'b c'"
+}
+
+test "unit: status records keep spaces and rename sources" {
+    let nul = std.text.from_scalar(0)
+    let out = " M my mod.py${nul}R  new name.py${nul}old name.py${nul}?? b.rs${nul}RM x.py${nul}y.py${nul}"
+    let names = parse_status(out)?
+    assert names.paths.len() == 3
+    assert names.paths[0] == "my mod.py"
+    assert names.paths[1] == "new name.py"
+    assert names.paths[2] == "x.py"
+    assert names.untracked.len() == 1 && names.untracked[0] == "b.rs"
+    assert names.sources.len() == 2
+    assert names.sources[0] == "old name.py"
+    assert names.sources[1] == "y.py"
+}
+
+test "unit: name-status records" {
+    let nul = std.text.from_scalar(0)
+    let out = "M${nul}a b.py${nul}R090${nul}old.py${nul}new.py${nul}D${nul}gone.rs${nul}"
+    let names = parse_name_status(out)?
+    assert names.paths.len() == 3
+    assert names.paths[0] == "a b.py"
+    assert names.paths[1] == "new.py"
+    assert names.paths[2] == "gone.rs"
+    assert names.sources.len() == 1 && names.sources[0] == "old.py"
+}
+
+test "unit: malformed git output is refused" {
+    let accepted = try {
+        let _ = parse_status("nonsense")?
+        true
+    } catch {
+        Fatal { .. } => false
+    }
+    assert !accepted
+}
+
+test "unit: a change that is left out is not a clean tree" {
+    assert left_out_reason(Changes {}) == ""
+    assert left_out_reason(Changes { generated: ["target/a.rs"] }).contains("generated")
+    assert left_out_reason(Changes { ignored: ["docs/a.py"] }).contains("trusted config")
+    let both = left_out_reason(Changes { generated: ["target/a.rs"], ignored: ["docs/a.py"] })
+    assert both.contains("generated") && both.contains("trusted config")
+}
+
+test "unit: ruff check never fixes" {
+    let argv = ruff_check_args("ruff", ["-a.py"])
+    assert argv.len() == 5
+    assert argv[1] == "check"
+    assert argv.contains("--no-fix")
+    assert argv.contains("--no-fix-only")
+    assert argv[4] == "./-a.py"
+}
+
+test "unit: cargo check covers every target" {
+    let argv = cargo_check_args("cargo", ["app"])
+    assert argv.len() == 6
+    assert argv[1] == "check"
+    assert argv.contains("--locked")
+    assert argv.contains("--all-targets")
+    assert argv[4] == "-p" && argv[5] == "app"
+}
+
+test "unit: inside covers the directory itself" {
+    assert is_inside("/r", "/r")
+    assert is_inside("/r", "/r/tmp")
+    assert !is_inside("/r", "/rest")
+    assert !is_inside("/r/a", "/r")
+    assert is_inside("/", "/tmp")
+}
+
+test "unit: help says that --no-tests is not a sandbox" {
+    assert help_text().contains("not a sandbox")
+}
+
+test "unit: options" {
+    let o = parse_options(["--files", "a b.py", "c.py", "--timeout=5", "--json", "--test-cmd", "python3 {files}"])?
+    assert o.files.len() == 2 && o.files[0] == "a b.py"
+    assert o.timeout_s == 5
+    assert o.json
+    assert o.test_cmd == "python3 {files}"
+    assert refusal(["--full", "--typecheck"]) == 0
+}
+
+test "unit: unsupported options are refused" {
+    assert refusal(["--nope"]) == 2
+    assert refusal(["stray"]) == 2
+    assert refusal(["--json=yes"]) == 2
+    assert refusal(["--timeout", "abc"]) == 2
+    assert refusal(["--timeout", "0"]) == 2
+    assert refusal(["--repo"]) == 2
+    assert refusal(["--files"]) == 2
+    assert refusal(["--base=--output=x"]) == 2
+    assert refusal(["--base", "HEAD", "--files", "a.py"]) == 2
+    assert refusal(["--no-tests", "--test-cmd", "true"]) == 2
+}
+
+test "unit: write needs approval" {
+    assert refusal(["--write"]) == 2
+    assert refusal(["--write", "--list"]) == 0
+    assert refusal(["--write", "--approve-write"]) == 0
+}
+
+test "unit: config" {
+    let config = parse_config("{\"skip\": [\"ruff\"], \"ignore\": [\"*.md\"], \"full_commands\": [[\"make\", \"test\"]]}")?
+    assert config.trusted
+    assert config.skip[0] == "ruff"
+    assert config.ignore[0] == "*.md"
+    assert config.full_commands.len() == 1 && config.full_commands[0][1] == "test"
+}
+
+test "unit: config refusals" {
+    assert config_refusal("{\"full_commands\": [\"touch x\"]}").contains("shell strings are refused")
+    assert config_refusal("{\"full_commands\": \"touch x\"}").contains("list of argv lists")
+    assert config_refusal("{\"full_commands\": [[]]}").contains("argv lists")
+    assert config_refusal("{\"py_test_command\": \"pytest\"}").contains("py_test_command")
+    assert config_refusal("{\"skip\": [\"pytest\"]}").contains("unknown step")
+    assert config_refusal("{\"surprise\": 1}").contains("not supported")
+    assert config_refusal("[]").contains("JSON object")
+    assert config_refusal("{").contains("not valid JSON")
+}
+
+test "unit: diagnostics are compact" {
+    let text = "ok line\na.py:1:2: E501 too long\na.py:9:4: E501 too long\nerror: boom\nplain\n"
+    let found = diagnostics(text, 12)
+    assert found.len() == 2
+    assert found[0] == "a.py:1:2: E501 too long"
+    assert found[1] == "error: boom"
+    assert diagnostics(text, 1).len() == 1
+    assert diagnostics("one\ntwo\nthree\nfour\n", 12).len() == 3
+    assert diagnostics(text, 0).is_empty()
+}
+
+test "unit: terminal escapes are removed" {
+    let esc = std.text.from_scalar(27)
+    assert clean_line("${esc}[31merror${esc}[0m: x") == "error: x"
+    assert !clean_line("${esc}]0;title").contains("title")
+}
+
+test "unit: clip keeps whole characters" {
+    assert clip("abcdef", 3) == "abc"
+    assert clip("aéb", 2) == "a"
+}
+
+test "unit: numbers" {
+    assert seconds_short(1290) == "1.2"
+    assert seconds_json(1050) == "1.05"
+    assert pad2(7) == "07" && pad2(12) == "12"
+    assert compact_stamp("2026-12-31T10:20:30.123Z") == "20261231T102030"
+    assert slug("a b/c") == "a-b-c"
+}
+
+test "unit: cargo test counts" {
+    assert cargo_test_count("running 0 tests\n\nrunning 2 tests\n") == .Some(2)
+    assert cargo_test_count("running 0 tests\n") == .Some(0)
+    assert cargo_test_count("Compiling x\n").is_none()
+    assert manifest_edition("[package]\nedition = \"2018\"\n") == "2018"
+    assert manifest_edition("[package]\n") == "2021"
+}
+
+test "unit: python focus" {
+    let index: Vec<str> = ["a/test_calc.py", "tests/calc_test.py", "tests/test_other.py", "web/calc.test.ts"]
+    let by_name = py_focus(["src/calc.py"], [], index)
+    assert by_name.len() == 2
+    assert by_name[0] == "a/test_calc.py" && by_name[1] == "tests/calc_test.py"
+    assert py_focus([], ["src/calc.py"], index).len() == 2
+    assert py_focus(["tests/test_other.py"], [], index).len() == 1
+    assert py_focus(["tests/helpers.py"], [], index).len() == 2
+    assert py_focus(["src/unknown.py"], [], index).is_empty()
+}
+
+test "unit: javascript focus" {
+    let index: Vec<str> = ["src/calc.test.ts", "src/deep/calc.spec.tsx", "tests/view.test.js", "tests/index.test.js", "src/__tests__/menu.js"]
+    let near = js_focus(["src/calc.ts"], [], index)
+    assert near.len() == 2
+    assert js_focus(["src/view.js"], [], index).len() == 1
+    assert js_focus(["lib/index.js"], [], index).is_empty()
+    assert js_focus(["src/menu.js"], [], index).len() == 1
+    assert js_focus(["src/calc.test.ts"], [], index).len() == 1
+    assert !is_js_test("src/calc.test.ts.snap")
+}
+
+test "unit: cargo metadata" {
+    let text = "{\"workspace_root\": \"/w\", \"packages\": [{\"name\": \"app\", \"manifest_path\": \"/w/app/Cargo.toml\", \"edition\": \"2024\", \"targets\": [{\"kind\": [\"lib\"], \"name\": \"app\", \"src_path\": \"/w/app/src/lib.rs\"}, {\"kind\": [\"test\"], \"name\": \"flow\", \"src_path\": \"/w/app/tests/flow.rs\"}]}]}"
+    let crates = parse_metadata(text)?
+    assert crates.len() == 1
+    assert crates[0].edition == "2024"
+    assert crates[0].test_names.len() == 1
+
+    let plan = RustPlan {}
+    add_to_unit(mut plan, crates[0], "/w/app/tests/flow.rs")
+    assert plan.units.len() == 1 && plan.units[0].tests_only
+    assert plan.units[0].tests[0] == "flow"
+    add_to_unit(mut plan, crates[0], "/w/app/src/lib.rs")
+    assert plan.units.len() == 1 && !plan.units[0].tests_only
+    assert plan.units[0].packages.len() == 1
+}
+
+test "unit: only covered changes are verified" {
+    let py: Vec<Area> = [.Py]
+    assert decide([sample_step(.Py, .Pass)], py).exit == 0
+    assert decide([sample_step(.All, .Pass)], py).exit == 0
+    assert decide([sample_step(.Hygiene, .Pass)], py).exit == 3
+    assert decide([sample_step(.Js, .Pass)], py).exit == 3
+    assert decide([sample_step(.Hygiene, .Pass)], []).exit == 3
+    assert decide([], []).exit == 3
+}
+
+test "unit: missing never passes and failure wins" {
+    let py: Vec<Area> = [.Py]
+    let missing = decide([sample_step(.Py, .Pass), sample_step(.Py, .Missing)], py)
+    assert missing.exit == 3 && missing.label == "UNVERIFIED"
+    let failed = decide([sample_step(.Py, .Missing), sample_step(.Py, .Fail)], py)
+    assert failed.exit == 1 && failed.label == "FAILED"
+}
+
+test "unit: runs without tests are not passes" {
+    let quiet = LogText { text: "running 0 tests\n", partial: false }
+    assert judge_outcome(Outcome { exit: 0 }, .CargoTest, quiet).0 == Status.Skip
+    assert judge_outcome(Outcome { exit: 0 }, .Plain, quiet).0 == Status.Pass
+    assert judge_outcome(Outcome { exit: 5 }, .PytestFocused, quiet).0 == Status.Missing
+    assert judge_outcome(Outcome { exit: 5 }, .Plain, quiet).0 == Status.Fail
+    assert judge_outcome(Outcome { exit: 4 }, .Nextest, quiet).0 == Status.Skip
+    assert judge_outcome(Outcome { exit: 127, absent: true }, .Plain, quiet).0 == Status.Missing
+    assert judge_outcome(Outcome { exit: 124, timed_out: true }, .Plain, quiet).0 == Status.Fail
+}
+
+test "unit: summary rows are JSON" {
+    let row = json_step(Step { name: "a \"b\"", area: .Py, status: .Missing, why: "x\ny" })
+    let value = std.json.decode_value_bytes(row, 8)?
+    assert json_member_text(value, "step") == "a \"b\""
+    assert json_member_text(value, "status") == "MISSING"
+    assert json_member_text(value, "why") == "x\ny"
+}

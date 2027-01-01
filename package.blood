@@ -1,0 +1,6 @@
+Package {
+    name: "agent-check"
+    version: "0.1.0"
+    entry: "agentcheck.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock]
+}
