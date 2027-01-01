@@ -20,7 +20,7 @@ name="agent-check-$version-$(uname -s | tr 'A-Z' 'a-z')-$(uname -m)"
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir "$stage/$name"
-cp bin/agent-check README.md SKILL.md CHANGELOG.md LICENSE "$stage/$name/"
+cp bin/agent-check README.md banner-dark.svg banner-light.svg SKILL.md CHANGELOG.md LICENSE "$stage/$name/"
 chmod 755 "$stage/$name/agent-check"
 if [ "$(uname -s)" = Linux ]; then
     # GNU tar: do not record the builder's user or group.
